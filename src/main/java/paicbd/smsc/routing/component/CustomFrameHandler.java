@@ -12,30 +12,33 @@ import paicbd.smsc.routing.loaders.SettingsLoader;
 
 import java.util.Objects;
 
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_ROUTING_RULE;
 import static com.paicbd.smsc.utils.WebsocketConstants.ADD_OR_UPDATE_SMS_DIAMETER_GATEWAY;
 import static com.paicbd.smsc.utils.WebsocketConstants.REMOVE_DIAMETER_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.CONNECT_HTTP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.CONNECT_SIP_GATEWAYS_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.CONNECT_SMPP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.CONNECT_SS7_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.DELETE_HTTP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.DELETE_ROUTING_RULE;
-import static paicbd.smsc.routing.util.Constants.DELETE_SERVICE_HTTP_PROVIDER_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.DELETE_SERVICE_SMPP_PROVIDER_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.DELETE_SIP_GATEWAYS_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.DELETE_SMPP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.DELETE_SS7_CONFIG;
-import static paicbd.smsc.routing.util.Constants.STOP_HTTP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.STOP_SIP_GATEWAYS_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.STOP_SMPP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.UPDATE_GS_SMPP_HTTP;
-import static paicbd.smsc.routing.util.Constants.UPDATE_HTTP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.UPDATE_ROUTING_RULE;
-import static paicbd.smsc.routing.util.Constants.UPDATE_SERVICE_HTTP_PROVIDER_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.UPDATE_SERVICE_SMPP_PROVIDER_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.UPDATE_SIP_GATEWAYS_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.UPDATE_SMPP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.UPDATE_SS7_CONFIG;
+import static com.paicbd.smsc.utils.WebsocketConstants.CONNECT_HTTP2_GATEWAY_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.CONNECT_HTTP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.CONNECT_SIP_GATEWAYS_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.CONNECT_SMPP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.CONNECT_SS7_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_HTTP2_GATEWAYS_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_HTTP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_ROUTING_RULE;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_HTTP_SERVICE_PROVIDER;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_SMPP_SERVICE_PROVIDER;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_SIP_GATEWAYS_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_SMPP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_SS7_CONFIG;
+import static com.paicbd.smsc.utils.WebsocketConstants.STOP_HTTP2_GATEWAY_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.STOP_HTTP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.STOP_SIP_GATEWAYS_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.STOP_SMPP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_GENERAL_SETTINGS_SMPP_HTTP;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_HTTP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_HTTP_SERVICE_PROVIDER;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_SMPP_SERVICE_PROVIDER;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_SIP_GATEWAYS_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_SMPP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_SS7_CONFIG;
 
 @Slf4j
 @Component
@@ -57,7 +60,7 @@ public class CustomFrameHandler implements FrameHandler {
         switch (destination) {
             case UPDATE_ROUTING_RULE -> routingRulesLoader.updateRoutingRule(identifier);
             case DELETE_ROUTING_RULE -> routingRulesLoader.deleteRoutingRule(identifier);
-            case UPDATE_GS_SMPP_HTTP -> {
+            case UPDATE_GENERAL_SETTINGS_SMPP_HTTP -> {
                 settingsLoader.loadOrUpdateSmppHttpSettings();
                 settingsLoader.loadOrUpdateCommonSettings();
             }
@@ -66,14 +69,16 @@ public class CustomFrameHandler implements FrameHandler {
             case UPDATE_SMPP_GATEWAY, CONNECT_SMPP_GATEWAY, STOP_SMPP_GATEWAY, UPDATE_HTTP_GATEWAY,
                  CONNECT_HTTP_GATEWAY, STOP_HTTP_GATEWAY -> gatewaysLoader.updateGateway(identifier);
             case DELETE_SMPP_GATEWAY, DELETE_HTTP_GATEWAY -> gatewaysLoader.deleteGateway(identifier);
-            case UPDATE_SERVICE_SMPP_PROVIDER_ENDPOINT, UPDATE_SERVICE_HTTP_PROVIDER_ENDPOINT ->
+            case UPDATE_SMPP_SERVICE_PROVIDER, UPDATE_HTTP_SERVICE_PROVIDER ->
                     serviceProvidersLoader.updateServiceProvider(identifier);
-            case DELETE_SERVICE_SMPP_PROVIDER_ENDPOINT, DELETE_SERVICE_HTTP_PROVIDER_ENDPOINT ->
+            case DELETE_SMPP_SERVICE_PROVIDER, DELETE_HTTP_SERVICE_PROVIDER ->
                     deleteAction(identifier);
             case ADD_OR_UPDATE_SMS_DIAMETER_GATEWAY -> gatewaysLoader.updateDiameterGateway(identifier);
             case REMOVE_DIAMETER_GATEWAY -> gatewaysLoader.deleteDiameterGateway(identifier);
             case UPDATE_SIP_GATEWAYS_ENDPOINT, CONNECT_SIP_GATEWAYS_ENDPOINT, STOP_SIP_GATEWAYS_ENDPOINT -> gatewaysLoader.updateSipGateways(identifier);
             case DELETE_SIP_GATEWAYS_ENDPOINT -> gatewaysLoader.deleteSipGateways(identifier);
+            case CONNECT_HTTP2_GATEWAY_ENDPOINT, STOP_HTTP2_GATEWAY_ENDPOINT -> gatewaysLoader.updateHttp2Gateways(identifier);
+            case DELETE_HTTP2_GATEWAYS_ENDPOINT -> gatewaysLoader.deleteHttp2Gateways(identifier);
             default -> log.warn("Unknown destination: {}", headers.getDestination());
         }
     }

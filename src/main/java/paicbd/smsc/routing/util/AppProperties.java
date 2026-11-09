@@ -44,6 +44,9 @@ public class AppProperties {
     @Value("${redis.connection.user:}")
     private String redisUser;
 
+    @Value("${redis.standalone.enabled:false}")
+    private boolean redisStandaloneEnabled;
+
     @Value("${websocket.server.enabled}")
     private boolean wsEnabled;
 
@@ -103,6 +106,11 @@ public class AppProperties {
 
     @Value("${smsc.split.msg.reference.type:8BIT}")
     private String splitMsgReferenceType;
+
+    // When enabled, messages that already arrive as multipart (concatenated at origin via UDH
+    // or SAR TLVs) are also flagged as split_for_smsc, not only the ones split by this module.
+    @Value("${smsc.split.flag.all.multipart:false}")
+    private boolean splitFlagForAllMultipart;
 
     @Value("${smsc.default.dlr.data-coding:0}")
     private int smscDefaultDlrDataCoding;

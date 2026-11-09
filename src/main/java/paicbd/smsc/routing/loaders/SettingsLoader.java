@@ -11,7 +11,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
 import com.paicbd.smsc.dto.Ss7Settings;
 import org.springframework.util.Assert;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 import java.util.List;
 import java.util.Map;
@@ -27,7 +27,7 @@ import static com.paicbd.smsc.utils.GeneralSmscConstants.SS7_SETTINGS_HASH_NAME;
 @Component
 @RequiredArgsConstructor
 public class SettingsLoader {
-    private final JedisCluster jedisCluster;
+    private final RedisManager redisManager;
     private final ConcurrentMap<Integer, Ss7Settings> ss7SettingsMap;
     private final ConcurrentMap<String, String> commonSettingsMap;
 
@@ -38,12 +38,13 @@ public class SettingsLoader {
     public void init() {
         log.info("Loading Global Settings");
         this.loadOrUpdateSmppHttpSettings();
+        this.loadOrUpdateCommonSettings();
         this.loadAllSs7Settings();
     }
 
     public void loadOrUpdateSmppHttpSettings() {
         log.info("Start loading smpp-http settings");
-        String gsRaw = this.jedisCluster.hget(GENERAL_SETTINGS_HASH_NAME,
+        String gsRaw = this.redisManager.hget(GENERAL_SETTINGS_HASH_NAME,
                 GENERAL_SETTINGS_SMPP_HTTP_CONFIG_KEY);
 
         if (Objects.isNull(gsRaw)) {
@@ -56,7 +57,7 @@ public class SettingsLoader {
 
     private void loadAllSs7Settings() {
         log.info("Start loading ss7 settings");
-        Map<String, String> hashValues = this.jedisCluster.hgetAll(SS7_SETTINGS_HASH_NAME);
+        Map<String, String> hashValues = this.redisManager.hgetAll(SS7_SETTINGS_HASH_NAME);
         if (hashValues.isEmpty()) {
             log.warn("No ss7 settings found in cache.");
             return;
@@ -81,7 +82,7 @@ public class SettingsLoader {
     }
 
     public void updateSpecificSs7Setting(Integer networkId) {
-        String ss7Setting = jedisCluster.hget(SS7_SETTINGS_HASH_NAME, networkId.toString());
+        String ss7Setting = redisManager.hget(SS7_SETTINGS_HASH_NAME, networkId.toString());
         if (Objects.isNull(ss7Setting)) {
             log.info("Error trying update ss7 setting for network id {}", networkId);
             return;
@@ -97,7 +98,7 @@ public class SettingsLoader {
     }
 
     public void loadOrUpdateCommonSettings() {
-        String commonSettingsRaw = jedisCluster.hget(GENERAL_SETTINGS_HASH_NAME, GENERAL_SETTINGS_COMMON_KEY);
+        String commonSettingsRaw = redisManager.hget(GENERAL_SETTINGS_HASH_NAME, GENERAL_SETTINGS_COMMON_KEY);
         if (Objects.isNull(commonSettingsRaw)) {
             log.warn("No common_settings found in Redis");
             return;

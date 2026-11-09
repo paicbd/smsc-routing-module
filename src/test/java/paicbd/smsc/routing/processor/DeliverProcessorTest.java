@@ -10,7 +10,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 import paicbd.smsc.routing.util.AppProperties;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 import java.time.Duration;
 import java.util.List;
@@ -22,7 +22,7 @@ import static org.mockito.Mockito.verify;
 @ExtendWith(MockitoExtension.class)
 class DeliverProcessorTest {
     @Mock
-    JedisCluster jedisCluster;
+    RedisManager redisManager;
 
     @Mock
     AppProperties appProperties;

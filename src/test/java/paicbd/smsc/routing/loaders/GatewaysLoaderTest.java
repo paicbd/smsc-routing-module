@@ -1,6 +1,7 @@
 package paicbd.smsc.routing.loaders;
 
 import com.paicbd.smsc.dto.Gateway;
+import com.paicbd.smsc.dto.Http2Gateway;
 import com.paicbd.smsc.dto.SipGateways;
 import com.paicbd.smsc.dto.diameter.ConnectionType;
 import com.paicbd.smsc.dto.diameter.DiameterConfig;
@@ -14,7 +15,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 import java.util.Collections;
 import java.util.Map;
@@ -31,7 +32,7 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class GatewaysLoaderTest {
     @Mock
-    JedisCluster jedisCluster;
+    RedisManager redisManager;
 
     @Mock
     ConcurrentMap<Integer, Gateway> gateways;
@@ -42,6 +43,9 @@ class GatewaysLoaderTest {
     @Mock
     ConcurrentMap<Integer, SipGateways> sipGatewaysConcurrentMap;
 
+    @Mock
+    ConcurrentMap<Integer, Http2Gateway> http2GatewayMap;
+
     @Spy
     @InjectMocks
     GatewaysLoader gatewaysLoader;
@@ -51,7 +55,8 @@ class GatewaysLoaderTest {
         gateways = spy(new ConcurrentHashMap<>());
         diameterGatewayMap = spy(new ConcurrentHashMap<>());
         sipGatewaysConcurrentMap = spy(new ConcurrentHashMap<>());
-        gatewaysLoader = new GatewaysLoader(jedisCluster, gateways, diameterGatewayMap, sipGatewaysConcurrentMap);
+        http2GatewayMap = spy(new ConcurrentHashMap<>());
+        gatewaysLoader = new GatewaysLoader(redisManager, gateways, diameterGatewayMap, sipGatewaysConcurrentMap, http2GatewayMap);
     }
 
     @Test
@@ -83,9 +88,16 @@ class GatewaysLoaderTest {
                 .build();
         Map<String, String> sipGatewaysFromRedis = Map.of("1", sipGateways.toString());
 
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME)).thenReturn(gatewaysMap);
-        when(jedisCluster.hgetAll(GeneralSmscConstants.DIAMETER_GATEWAYS_HASH_NAME)).thenReturn(diametergatewaysMap);
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SIP_GATEWAYS_HASH_NAME)).thenReturn(sipGatewaysFromRedis);
+        Http2Gateway http2Gateway = Http2Gateway.builder()
+                .networkId(1)
+                .name("http2Gateway")
+                .build();
+        Map<String, String> http2GatewaysFromRedis = Map.of("1", http2Gateway.toString());
+
+        when(redisManager.hgetAll(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME)).thenReturn(gatewaysMap);
+        when(redisManager.hgetAll(GeneralSmscConstants.DIAMETER_GATEWAYS_HASH_NAME)).thenReturn(diametergatewaysMap);
+        when(redisManager.hgetAll(GeneralSmscConstants.SIP_GATEWAYS_HASH_NAME)).thenReturn(sipGatewaysFromRedis);
+        when(redisManager.hgetAll(GeneralSmscConstants.HTTP2_GATEWAYS_HASH_NAME)).thenReturn(http2GatewaysFromRedis);
 
         gatewaysLoader.init();
 
@@ -113,19 +125,29 @@ class GatewaysLoaderTest {
         verify(sipGatewaysConcurrentMap).put(sipNetworkIdCaptor.capture(), sipGatewaysCaptor.capture());
         assertEquals(1, (int) sipNetworkIdCaptor.getValue());
         assertEquals(1, sipGatewaysConcurrentMap.size());
+
+        ArgumentCaptor<Integer> http2NetworkIdCaptor = ArgumentCaptor.forClass(Integer.class);
+        ArgumentCaptor<Http2Gateway> http2GatewaysCaptor = ArgumentCaptor.forClass(Http2Gateway.class);
+        verify(http2GatewayMap).put(http2NetworkIdCaptor.capture(), http2GatewaysCaptor.capture());
+        assertEquals(1, (int) http2NetworkIdCaptor.getValue());
+        assertEquals(1, http2GatewayMap.size());
+        assertEquals(http2Gateway.getNetworkId(), http2GatewaysCaptor.getValue().getNetworkId());
+        assertEquals(http2Gateway.getName(), http2GatewaysCaptor.getValue().getName());
     }
 
     @Test
     @DisplayName("init handles empty data")
     void initWithoutData() {
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME)).thenReturn(Collections.emptyMap());
-        when(jedisCluster.hgetAll(GeneralSmscConstants.DIAMETER_GATEWAYS_HASH_NAME)).thenReturn(Collections.emptyMap());
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SIP_GATEWAYS_HASH_NAME)).thenReturn(Collections.emptyMap());
+        when(redisManager.hgetAll(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME)).thenReturn(Collections.emptyMap());
+        when(redisManager.hgetAll(GeneralSmscConstants.DIAMETER_GATEWAYS_HASH_NAME)).thenReturn(Collections.emptyMap());
+        when(redisManager.hgetAll(GeneralSmscConstants.SIP_GATEWAYS_HASH_NAME)).thenReturn(Collections.emptyMap());
+        when(redisManager.hgetAll(GeneralSmscConstants.HTTP2_GATEWAYS_HASH_NAME)).thenReturn(Collections.emptyMap());
 
         gatewaysLoader.init();
         assertTrue(gateways.isEmpty());
         assertTrue(diameterGatewayMap.isEmpty());
         assertTrue(sipGatewaysConcurrentMap.isEmpty());
+        assertTrue(http2GatewayMap.isEmpty());
     }
 
     @Test
@@ -151,7 +173,7 @@ class GatewaysLoaderTest {
 
         gateways.put(currentGateway.getNetworkId(), currentGateway);
 
-        when(jedisCluster.hget(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME, "1")).thenReturn(updatedGateway.toString());
+        when(redisManager.hget(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME, "1")).thenReturn(updatedGateway.toString());
 
         gatewaysLoader.updateGateway("1");
 
@@ -175,7 +197,7 @@ class GatewaysLoaderTest {
     @Test
     @DisplayName("update gateway without data")
     void updateGatewayWithoutData() {
-        when(jedisCluster.hget(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME, "1")).thenReturn(null);
+        when(redisManager.hget(GeneralSmscConstants.SMPP_HTTP_GATEWAYS_HASH_NAME, "1")).thenReturn(null);
 
         gatewaysLoader.updateGateway("1");
 
@@ -213,7 +235,7 @@ class GatewaysLoaderTest {
                 .build();
 
         sipGatewaysConcurrentMap.put(currentSipGateways.getNetworkId(), currentSipGateways);
-        when(jedisCluster.hget(GeneralSmscConstants.SIP_GATEWAYS_HASH_NAME, "1")).thenReturn(updatedSipGateways.toString());
+        when(redisManager.hget(GeneralSmscConstants.SIP_GATEWAYS_HASH_NAME, "1")).thenReturn(updatedSipGateways.toString());
 
         gatewaysLoader.updateSipGateways("1");
 
@@ -265,7 +287,7 @@ class GatewaysLoaderTest {
 
 
         diameterGatewayMap.put(currentDiameterGateway.getNetworkId(), currentDiameterGateway);
-        when(jedisCluster.hget(GeneralSmscConstants.DIAMETER_GATEWAYS_HASH_NAME, "1")).thenReturn(updatedDiameterGateway.toString());
+        when(redisManager.hget(GeneralSmscConstants.DIAMETER_GATEWAYS_HASH_NAME, "1")).thenReturn(updatedDiameterGateway.toString());
         gatewaysLoader.updateDiameterGateway("1");
 
         ArgumentCaptor<Integer> networkIdCaptor = ArgumentCaptor.forClass(Integer.class);
@@ -301,6 +323,57 @@ class GatewaysLoaderTest {
         assertEquals(1, diameterGatewayMap.size());
         gatewaysLoader.deleteDiameterGateway("4");
         assertTrue(diameterGatewayMap.isEmpty());
+    }
+
+    @Test
+    @DisplayName("update http2 gateways with redis data")
+    void updateHttp2GatewaysWithRedisData() {
+        Http2Gateway currentHttp2Gateways = Http2Gateway.builder()
+                .networkId(1)
+                .name("http2Gateways")
+                .build();
+        Http2Gateway updatedHttp2Gateways = Http2Gateway.builder()
+                .networkId(1)
+                .name("updatedHttp2Gateways")
+                .build();
+
+        http2GatewayMap.put(currentHttp2Gateways.getNetworkId(), currentHttp2Gateways);
+        when(redisManager.hget(GeneralSmscConstants.HTTP2_GATEWAYS_HASH_NAME, "1")).thenReturn(updatedHttp2Gateways.toString());
+
+        gatewaysLoader.updateHttp2Gateways("1");
+
+        ArgumentCaptor<Integer> networkIdCaptor = ArgumentCaptor.forClass(Integer.class);
+        ArgumentCaptor<Http2Gateway> http2GatewaysCaptor = ArgumentCaptor.forClass(Http2Gateway.class);
+        verify(http2GatewayMap, atLeast(1)).put(networkIdCaptor.capture(), http2GatewaysCaptor.capture());
+
+        assertEquals(1, http2GatewayMap.size());
+        assertEquals(1, (int) networkIdCaptor.getValue());
+        assertEquals(updatedHttp2Gateways.getNetworkId(), http2GatewaysCaptor.getValue().getNetworkId());
+        assertEquals(updatedHttp2Gateways.getName(), http2GatewaysCaptor.getValue().getName());
+    }
+
+    @Test
+    @DisplayName("update http2 gateways without data")
+    void updateHttp2GatewaysWithoutData() {
+        when(redisManager.hget(GeneralSmscConstants.HTTP2_GATEWAYS_HASH_NAME, "1")).thenReturn(null);
+
+        gatewaysLoader.updateHttp2Gateways("1");
+
+        assertTrue(http2GatewayMap.isEmpty());
+    }
+
+    @Test
+    @DisplayName("delete http2 gateways")
+    void deleteHttp2Gateways() {
+        Http2Gateway http2Gateways = Http2Gateway.builder()
+                .networkId(1)
+                .name("http2Gateways")
+                .build();
+
+        http2GatewayMap.put(http2Gateways.getNetworkId(), http2Gateways);
+        gatewaysLoader.deleteHttp2Gateways("1");
+        verify(http2GatewayMap).remove(1);
+        assertTrue(http2GatewayMap.isEmpty());
     }
 
 }

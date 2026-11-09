@@ -2,7 +2,10 @@ package paicbd.smsc.routing.processor;
 
 import com.paicbd.smsc.dto.Gateway;
 import com.paicbd.smsc.dto.GeneralSettings;
+import com.paicbd.smsc.dto.Http2Gateway;
 import com.paicbd.smsc.dto.MessageEvent;
+import com.paicbd.smsc.dto.RetryProfileData;
+import com.paicbd.smsc.dto.MessagePart;
 import com.paicbd.smsc.dto.MessageRegister;
 import com.paicbd.smsc.dto.RoutingRule;
 import com.paicbd.smsc.dto.SipGateways;
@@ -13,6 +16,7 @@ import com.paicbd.smsc.dto.diameter.DiameterConfig;
 import com.paicbd.smsc.kafka.KafkaTopicsConstants;
 import com.paicbd.smsc.kafka.KafkaUtils;
 import com.paicbd.smsc.scylla.ScyllaManager;
+import com.paicbd.smsc.utils.ChargingType;
 import com.paicbd.smsc.utils.Converter;
 import com.paicbd.smsc.utils.EncodingUtils;
 import com.paicbd.smsc.utils.ErrorCodes;
@@ -21,6 +25,7 @@ import com.paicbd.smsc.utils.RegEventState;
 import com.paicbd.smsc.utils.RequestDelivery;
 import com.paicbd.smsc.utils.SmppUtils;
 import com.paicbd.smsc.utils.UtilsEnum;
+import com.paicore.sba.stack.openapi.model.UeSmsContextData;
 import org.jsmpp.bean.OptionalParameter;
 import org.awaitility.Awaitility;
 import org.junit.jupiter.api.BeforeEach;
@@ -30,6 +35,7 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
 import org.junit.jupiter.params.provider.MethodSource;
+import org.junit.jupiter.params.provider.ValueSource;
 import org.mockito.ArgumentCaptor;
 import org.mockito.InjectMocks;
 import org.mockito.Mock;
@@ -53,6 +59,7 @@ import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 import java.util.stream.Stream;
 
 import static com.paicbd.smsc.utils.GeneralSmscConstants.USE_DND_FILTERING;
@@ -60,7 +67,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
-import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -69,8 +75,8 @@ import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyList;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.nullable;
 import static org.mockito.Mockito.atLeastOnce;
+import static org.mockito.Mockito.lenient;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
@@ -109,13 +115,19 @@ class CommonProcessorTest {
     @Mock
     ConcurrentMap<Integer, SipGateways> sipGatewaysConcurrentMap;
 
+    @Mock
+    ConcurrentMap<Integer, Http2Gateway> http2GatewayMap;
+
     @InjectMocks
     CommonProcessor commonProcessor;
 
     @BeforeEach
     void setUp() {
         commonProcessor = new CommonProcessor(creditHandler, settingsLoader,
-                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap);
+                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap, http2GatewayMap);
+        // protocols that need no registration lookup keep the destination they were given; SIP/HTTP2 cases override this stub
+        lenient().when(routingMatcher.validateProtocolWithRegisterData(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class)))
+                .thenAnswer(invocation -> invocation.getArgument(0));
     }
 
 
@@ -256,7 +268,7 @@ class CommonProcessorTest {
 
         gateways.put(2, gateway);
         commonProcessor = new CommonProcessor(creditHandler, settingsLoader,
-                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap);
+                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap, http2GatewayMap);
         MessageEvent eventDc4 = MessageEvent.builder()
                 .id("1747167540021-14605739631291")
                 .broadcastId(1)
@@ -333,7 +345,6 @@ class CommonProcessorTest {
         assertNotNull(eventDc0.getMessageBytes());
         assertEquals(0, eventDc0.getUdhLength());
         assertFalse(EncodingUtils.isHexadecimal(eventDc0.getShortMessage()));
-
         commonProcessor.processMessagePayloadTlvIfApply(eventDc0);
 
     }
@@ -431,7 +442,11 @@ class CommonProcessorTest {
             messageEvent.setOptionalParameters(Collections.singletonList(optionalParameter));
         }
 
-        GeneralSettings generalSettings = new GeneralSettings();
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .encodingGsm7(EncodingUtils.GSM7)
+                .encodingUcs2(EncodingUtils.UCS2)
+                .encodingIso88591(EncodingUtils.ISO88591)
+                .build();
         when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
 
         if (Objects.nonNull(gateway) && (!GeneralSmscConstants.SIP_PROTOCOL.equalsIgnoreCase(Objects.requireNonNull(selectedDestination).getProtocol()) || Objects.isNull(registerData))) {
@@ -444,7 +459,7 @@ class CommonProcessorTest {
 
         if (Objects.nonNull(selectedDestination) && GeneralSmscConstants.SIP_PROTOCOL.equalsIgnoreCase(selectedDestination.getProtocol())) {
             when(scyllaManager.getSipRegistrationByMsisdn(anyString())).thenReturn(registerData);
-            when(routingMatcher.validateAndGetNextNonSipDestination(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class), nullable(MessageRegister.class))).thenCallRealMethod();
+            this.delegateProtocolValidationToRealMatcher();
             if (Objects.nonNull(registerData)) {
                 when(sipGatewaysConcurrentMap.get(selectedDestination.getNetworkId())).thenReturn(
                         SipGateways.builder()
@@ -483,8 +498,7 @@ class CommonProcessorTest {
 
         when(routingMatcher.getRouting(any())).thenReturn(routingRule);
         when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(routingRule.getDestination().getFirst());
-        when(scyllaManager.getSipRegistrationByMsisdn(anyString())).thenReturn(null);
-        when(routingMatcher.validateAndGetNextNonSipDestination(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class), nullable(MessageRegister.class)))
+        when(routingMatcher.validateProtocolWithRegisterData(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class)))
                 .thenReturn(null);
 
         commonProcessor.processMessage(messageEvent);
@@ -628,13 +642,20 @@ class CommonProcessorTest {
                 .originNetworkId(1)
                 .messageParts(List.of(new com.paicbd.smsc.dto.MessagePart(), new com.paicbd.smsc.dto.MessagePart()))
                 .build();
+        MessageEvent spOneWithEmptyParts = MessageEvent.builder()
+
+                .originNetworkType("SP")
+                .originNetworkId(1)
+                .messageParts(List.of())
+                .build();
         MessageEvent spTwo = MessageEvent.builder().originNetworkType("SP").originNetworkId(2).build();
         MessageEvent gwMessage = MessageEvent.builder().originNetworkType("GW").originNetworkId(1).build();
 
-        Runnable runnable = commonProcessor.incrementCreditUsedByOriginNetworkId(List.of(spOne, spOneWithParts, spTwo, gwMessage));
+        Runnable runnable = commonProcessor.incrementCreditUsedByOriginNetworkId(
+                List.of(spOne, spOneWithParts, spOneWithEmptyParts, spTwo, gwMessage));
         runnable.run();
 
-        verify(creditHandler).incrementCreditUsed(1, 3);
+        verify(creditHandler).incrementCreditUsed(1, 4);
         verify(creditHandler).incrementCreditUsed(2, 1);
     }
 
@@ -813,7 +834,10 @@ class CommonProcessorTest {
                                 .build(),
                         null,
                         null,
-                        EncodingUtils.encodeMessage("Hello", EncodingUtils.GSM7)
+                        EncodingUtils.encodeMessage(
+                                EncodingUtils.bytesToHex(EncodingUtils.encodeMessage("Hello", EncodingUtils.GSM7)),
+                                EncodingUtils.GSM7
+                        )
                 ),
                 Arguments.of(
                         buildBroadcastHexMessage(EncodingUtils.UCS2, 8),
@@ -825,7 +849,10 @@ class CommonProcessorTest {
                                 .build(),
                         null,
                         null,
-                        EncodingUtils.encodeMessage("Hello", EncodingUtils.UCS2)
+                        EncodingUtils.encodeMessage(
+                                EncodingUtils.bytesToHex(EncodingUtils.encodeMessage("Hello", EncodingUtils.UCS2)),
+                                EncodingUtils.UCS2
+                        )
                 ),
                 Arguments.of(
                         buildBroadcastPlainTextMessage(0),
@@ -919,6 +946,17 @@ class CommonProcessorTest {
                 .build();
     }
 
+    /**
+     * The SIP/HTTP2 registration lookup now lives inside {@link RoutingMatcher#validateProtocolWithRegisterData},
+     * so the mocked collaborator delegates to a real instance backed by the mocked {@code scyllaManager}.
+     */
+    private void delegateProtocolValidationToRealMatcher() {
+        RoutingMatcher realRoutingMatcher = new RoutingMatcher(new ConcurrentHashMap<>(), scyllaManager);
+        when(routingMatcher.validateProtocolWithRegisterData(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class)))
+                .thenAnswer(invocation -> realRoutingMatcher.validateProtocolWithRegisterData(
+                        invocation.getArgument(0), invocation.getArgument(1), invocation.getArgument(2)));
+    }
+
     public static RoutingRule getRuleWithActionsAndSipDestination() {
         RoutingRule.Destination destinationGwSip = new RoutingRule.Destination();
         destinationGwSip.setPriority(1);
@@ -952,6 +990,62 @@ class CommonProcessorTest {
                 .autoMapVersion(true)
                 .hasActionAdvancedRules(false)
                 .destination(List.of(destinationGwSip, destinationGwSmpp))
+                .autoMapVersion(true)
+                .hasActionAdvancedRules(false)
+                .build();
+    }
+
+    public static RoutingRule getRuleWithActionsAndHttp2AndSipDestinations() {
+        RoutingRule.Destination destinationGwHttp2 = new RoutingRule.Destination();
+        destinationGwHttp2.setPriority(1);
+        destinationGwHttp2.setNetworkId(2);
+        destinationGwHttp2.setProtocol(GeneralSmscConstants.HTTP2_PROTOCOL);
+        destinationGwHttp2.setNetworkType("GW");
+
+        RoutingRule.Destination destinationGwSip = new RoutingRule.Destination();
+        destinationGwSip.setPriority(2);
+        destinationGwSip.setNetworkId(3);
+        destinationGwSip.setProtocol(GeneralSmscConstants.SIP_PROTOCOL);
+        destinationGwSip.setNetworkType("GW");
+
+        RoutingRule routingRule = getRuleWithActionsAndHttp2Destination();
+        routingRule.setDestination(List.of(destinationGwHttp2, destinationGwSip));
+        return routingRule;
+    }
+
+    public static RoutingRule getRuleWithActionsAndHttp2Destination() {
+        RoutingRule.Destination destinationGwHttp2 = new RoutingRule.Destination();
+        destinationGwHttp2.setPriority(1);
+        destinationGwHttp2.setNetworkId(2);
+        destinationGwHttp2.setProtocol(GeneralSmscConstants.HTTP2_PROTOCOL);
+        destinationGwHttp2.setNetworkType("GW");
+
+        RoutingRule.Destination destinationGwSmpp = new RoutingRule.Destination();
+        destinationGwSmpp.setPriority(2);
+        destinationGwSmpp.setNetworkId(3);
+        destinationGwSmpp.setProtocol(GeneralSmscConstants.SMPP_PROTOCOL);
+        destinationGwSmpp.setNetworkType("GW");
+
+        return RoutingRule.builder()
+                .id(11)
+                .originNetworkId(1)
+                .originNetworkType("SP")
+                .originProtocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .newSourceAddr("")
+                .newSourceAddrTon(2)
+                .newSourceAddrNpi(2)
+                .newDestinationAddr("")
+                .addSourceAddrPrefix("")
+                .removeSourceAddrPrefix("")
+                .newDestAddrTon(2)
+                .newDestAddrNpi(2)
+                .hasActionRules(true)
+                .addDestAddrPrefix("")
+                .removeDestAddrPrefix("")
+                .newGtSccpAddr("")
+                .autoMapVersion(true)
+                .hasActionAdvancedRules(false)
+                .destination(List.of(destinationGwHttp2, destinationGwSmpp))
                 .autoMapVersion(true)
                 .hasActionAdvancedRules(false)
                 .build();
@@ -1169,7 +1263,7 @@ class CommonProcessorTest {
         messageEvent.setDataCoding(dataCoding);
 
         commonProcessor = new CommonProcessor(creditHandler, settingsLoader,
-                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap);
+                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap, http2GatewayMap);
         CommonProcessor.MessagePart result = commonProcessor.getPartsOfMessage(messageEvent);
         assertNotNull(result);
         assertEquals(expectedResult, result);
@@ -1276,7 +1370,7 @@ class CommonProcessorTest {
         }
 
         commonProcessor = new CommonProcessor(creditHandler, settingsLoader,
-                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap);
+                routingMatcher, gateways, serviceProviders, scyllaManager, kafkaTemplate, diameterGatewayMap, appProperties, sipGatewaysConcurrentMap, http2GatewayMap);
         assertDoesNotThrow(() -> commonProcessor.processDlr(messageEvent));
 
         if (useGeneralSetting) {
@@ -1462,7 +1556,7 @@ class CommonProcessorTest {
                                 "1722442489766-7788604799213",
                                 2,
                                 false,
-                               lowPriorityHashMap,
+                                lowPriorityHashMap,
                                 false,
                                 "",
                                 "",
@@ -1789,7 +1883,7 @@ class CommonProcessorTest {
         // Create a deep copy of the event for two parts
         MessageEvent eventGsm7TwoParts = Converter.deepCopy(eventGsm7OneMessage, MessageEvent.class);
         eventGsm7TwoParts.setShortMessage(gsm7OneMessageSm + "!");
-        eventGsm7TwoParts.setMessageBytes(EncodingUtils.encodeMessage(gsm7OneMessageSm, 0));
+        eventGsm7TwoParts.setMessageBytes(EncodingUtils.encodeMessage(gsm7OneMessageSm + "!", 0));
 
         // MessageEvent for GSM 7-bit encoding with two parts
         MessageEvent eventGsm7TwoPartsWithUdh = Converter.deepCopy(eventGsm7OneMessage, MessageEvent.class);
@@ -1833,7 +1927,7 @@ class CommonProcessorTest {
         // Create a deep copy of the event for two parts
         MessageEvent eventBinaryTwoParts = Converter.deepCopy(eventBinaryOneMessage, MessageEvent.class);
         eventBinaryTwoParts.setShortMessage(binaryOneMessageSm + "21"); // 21 is -> !
-        byte[] binaryTwoPartsBytes = EncodingUtils.encodeMessage((binaryOneMessageSm + "21"), 2);
+        byte[] binaryTwoPartsBytes = EncodingUtils.hexToBytes(binaryOneMessageSm + "21");
         eventBinaryTwoParts.setMessageBytes(binaryTwoPartsBytes);
         eventBinaryTwoParts.setUdhLength(0); // Binary messages do not have UDH
         eventBinaryTwoParts.setUdhBytes(new byte[0]);
@@ -1910,6 +2004,397 @@ class CommonProcessorTest {
             byte[] messageByte = EncodingUtils.encodeMessage(event.getShortMessage(), encodingType);
             assertEquals(expectedMessageBytesSize.getFirst(), messageByte.length);
         }
+    }
+
+    @Test
+    void processCandidatesForLongMessagesKeepsGsm7ExtendedCharactersWhole() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .encodingGsm7(EncodingUtils.GSM7)
+                .encodingUcs2(EncodingUtils.UCS2)
+                .encodingIso88591(EncodingUtils.ISO88591)
+                .build();
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(gateways.get(2)).thenReturn(Gateway.builder()
+                .networkId(2)
+                .splitMessage(true)
+                .splitSmppType("UDH")
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        String message = "^".repeat(153);
+        MessageEvent event = MessageEvent.builder()
+                .messageId("gsm7-extended")
+                .destNetworkId(2)
+                .destProtocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .destNetworkType("GW")
+                .dataCoding(0)
+                .shortMessage(message)
+                .messageBytes(EncodingUtils.encodeMessage(message, EncodingUtils.GSM7))
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        assertEquals(3, event.getMessageParts().size());
+        assertEquals(message, event.getMessageParts().stream()
+                .map(com.paicbd.smsc.dto.MessagePart::getShortMessage)
+                .collect(Collectors.joining()));
+        assertTrue(event.getMessageParts().stream()
+                .allMatch(part -> part.getPartBytes().length <= 153));
+    }
+
+    @Test
+    void processCandidatesForLongMessagesEncodesOnceWhenMessageBytesAreMissing() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .encodingGsm7(EncodingUtils.GSM7)
+                .encodingUcs2(EncodingUtils.UCS2)
+                .encodingIso88591(EncodingUtils.ISO88591)
+                .build();
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(gateways.get(2)).thenReturn(Gateway.builder()
+                .networkId(2)
+                .splitMessage(true)
+                .splitSmppType("UDH")
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        String message = "^".repeat(100);
+        MessageEvent event = MessageEvent.builder()
+                .messageId("gsm7-missing-bytes")
+                .destNetworkId(2)
+                .destProtocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .destNetworkType("GW")
+                .dataCoding(0)
+                .shortMessage(message)
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        assertEquals(2, event.getMessageParts().size());
+        assertEquals(message, event.getMessageParts().stream()
+                .map(com.paicbd.smsc.dto.MessagePart::getShortMessage)
+                .collect(Collectors.joining()));
+    }
+
+    @Test
+    void processCandidatesForLongMessagesKeepsUcs2SurrogatePairsWithinByteLimit() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .encodingGsm7(EncodingUtils.GSM7)
+                .encodingUcs2(EncodingUtils.UCS2)
+                .encodingIso88591(EncodingUtils.ISO88591)
+                .build();
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(gateways.get(2)).thenReturn(Gateway.builder()
+                .networkId(2)
+                .splitMessage(true)
+                .splitSmppType("UDH")
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        String message = "\uD83D\uDE00".repeat(68);
+        MessageEvent event = MessageEvent.builder()
+                .messageId("ucs2-surrogate-pairs")
+                .destNetworkId(2)
+                .destProtocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .destNetworkType("GW")
+                .dataCoding(8)
+                .shortMessage(message)
+                .messageBytes(EncodingUtils.encodeMessage(message, EncodingUtils.UCS2))
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        assertEquals(3, event.getMessageParts().size());
+        assertEquals(message, event.getMessageParts().stream()
+                .map(com.paicbd.smsc.dto.MessagePart::getShortMessage)
+                .collect(Collectors.joining()));
+        assertTrue(event.getMessageParts().stream()
+                .allMatch(part -> part.getPartBytes().length <= 134));
+    }
+
+    @Test
+    void processCandidatesForLongMessagesSkipsEventsAlreadySplit() {
+        MessageEvent event = MessageEvent.builder()
+                .shortMessage("already split")
+                .messageParts(List.of(new com.paicbd.smsc.dto.MessagePart()))
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        verifyNoInteractions(settingsLoader, gateways, appProperties);
+    }
+
+    @Test
+    void processCandidatesForLongMessagesSplitsHttpServerAlertAtGsm7Boundaries() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .encodingGsm7(EncodingUtils.GSM7)
+                .encodingUcs2(EncodingUtils.UCS2)
+                .encodingIso88591(EncodingUtils.ISO88591)
+                .build();
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(gateways.get(2)).thenReturn(Gateway.builder()
+                .networkId(2)
+                .splitMessage(true)
+                .splitSmppType("UDH")
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        String message = "Count Anomaly Alert 158 ***  - up - actual 7,567 vs expected 350\r \r\r"
+                + "POPULATION\r--------------------------------------------------\r"
+                + "Filter  : CHL_TYPE=20 calLocationCode=1 AUTH_PATH=1\r"
+                + "Name    : ADVICE | Domestic | CAL Cards\r\r"
+                + "TOTAL COUNT\r--------------------------------------------------\r"
+                + "Status      : Higher Than Expected\rDirection   : up\rSeverity    : Critical\r"
+                + "Expected    : 350\rActual      : 7,567\rRatio       : 21.6398\rDiff        : 7,217\r"
+                + "Diff %      : 2063.98%\r\rTHRESHOLDS\r--------------------------------------------------\r"
+                + "Low medium threshold      : actual < 175\rLow high threshold        : actual <= 87\r"
+                + "Low critical threshold    : actual <= 35\rHigh medium threshold     : actual > 612\r"
+                + "High high threshold       : actual >= 787\rHigh critical threshold   : actual >= 1,049\r\r"
+                + "RUN DETAILS\r---------";
+        MessageEvent event = MessageEvent.builder()
+                .messageId("http-server-alert")
+                .destNetworkId(2)
+                .destProtocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .destNetworkType("GW")
+                .dataCoding(0)
+                .shortMessage(message)
+                .messageBytes(EncodingUtils.encodeMessage(message, EncodingUtils.GSM7))
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        int maxPartLength = commonProcessor.getPartsOfMessage(event).messageLength();
+        assertEquals(6, event.getMessageParts().size());
+        assertEquals(message, event.getMessageParts().stream()
+                .map(com.paicbd.smsc.dto.MessagePart::getShortMessage)
+                .collect(Collectors.joining()));
+        assertTrue(event.getMessageParts().stream()
+                .allMatch(part -> part.getPartBytes().length <= maxPartLength));
+        assertEquals(5, event.getMessageParts().stream()
+                .filter(part -> part.getPartBytes().length == maxPartLength)
+                .count());
+        assertTrue(event.getMessageParts().subList(0, event.getMessageParts().size() - 1).stream()
+                .allMatch(part -> part.getPartBytes().length == maxPartLength));
+    }
+
+    @Test
+    void processCandidatesForLongMessagesKeepsHexBytesWhole() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .encodingGsm7(EncodingUtils.GSM7)
+                .encodingUcs2(EncodingUtils.UCS2)
+                .encodingIso88591(EncodingUtils.ISO88591)
+                .build();
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(gateways.get(2)).thenReturn(Gateway.builder()
+                .networkId(2)
+                .splitMessage(true)
+                .splitSmppType("UDH")
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        String message = "4F5F".repeat(71);
+        MessageEvent event = MessageEvent.builder()
+                .messageId("binary-hex")
+                .destNetworkId(2)
+                .destProtocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .destNetworkType("GW")
+                .dataCoding(4)
+                .shortMessage(message)
+                .messageBytes(EncodingUtils.hexToBytes(message))
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        int maxPartLength = commonProcessor.getPartsOfMessage(event).messageLength();
+        assertEquals(message, event.getMessageParts().stream()
+                .map(com.paicbd.smsc.dto.MessagePart::getShortMessage)
+                .collect(Collectors.joining()));
+        assertTrue(event.getMessageParts().stream()
+                .allMatch(part -> part.getShortMessage().length() % 2 == 0));
+        assertTrue(event.getMessageParts().stream()
+                .allMatch(part -> part.getPartBytes().length <= maxPartLength));
+    }
+
+    @Test
+    @DisplayName("Test numeric-only message preserves original bytes for data coding 24")
+    void processCandidatesForLongMessagesWithNumericOnlyMessagePreservesOriginalBytes() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .validityPeriod(120)
+                .maxValidityPeriod(240)
+                .id(1)
+                .destAddrNpi(1)
+                .destAddrTon(1)
+                .sourceAddrNpi(1)
+                .sourceAddrTon(1)
+                .encodingGsm7(0)
+                .encodingUcs2(2)
+                .encodingIso88591(3)
+                .build();
+
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(settingsLoader.getSs7Settings(17)).thenReturn(Ss7Settings.builder()
+                .networkId(17)
+                .splitMessage(false)
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        String shortMessage = "88888888";
+        byte[] originalBytes = EncodingUtils.encodeMessage(shortMessage, EncodingUtils.UCS2);
+        MessageEvent event = MessageEvent.builder()
+                .destNetworkType("GW")
+                .destNetworkId(17)
+                .destProtocol("SS7")
+                .shortMessage(shortMessage)
+                .messageBytes(originalBytes)
+                .messageLength(originalBytes.length)
+                .dataCoding(24)
+                .esmClass(3)
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        assertEquals(shortMessage, event.getShortMessage());
+        assertArrayEquals(originalBytes, event.getMessageBytes());
+        assertEquals(originalBytes.length, event.getMessageBytes().length);
+        assertEquals(originalBytes.length, event.getMessageLength());
+        assertNull(event.getMessageParts());
+    }
+
+    @Test
+    @DisplayName("Test numeric-only message is not calculated as hexadecimal without UDH")
+    void getPartsOfMessageWithNumericOnlyMessageWithoutUdhDoesNotUseHexadecimalLength() {
+        when(settingsLoader.getSs7Settings(17)).thenReturn(Ss7Settings.builder()
+                .networkId(17)
+                .splitMessage(false)
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        MessageEvent event = MessageEvent.builder()
+                .destNetworkType("GW")
+                .destNetworkId(17)
+                .destProtocol("SS7")
+                .shortMessage("88888888")
+                .dataCoding(24)
+                .esmClass(3)
+                .build();
+
+        CommonProcessor.MessagePart result = commonProcessor.getPartsOfMessage(event);
+
+        assertNotNull(result);
+        assertEquals(1, result.parts());
+        assertEquals(8, result.messageLength());
+    }
+
+    @Test
+    @DisplayName("Test numeric-only UDH message keeps hexadecimal handling")
+    void getPartsOfMessageWithNumericOnlyUdhMessageKeepsHexadecimalLength() {
+        when(settingsLoader.getSs7Settings(17)).thenReturn(Ss7Settings.builder()
+                .networkId(17)
+                .splitMessage(false)
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        MessageEvent event = MessageEvent.builder()
+                .destNetworkType("GW")
+                .destNetworkId(17)
+                .destProtocol("SS7")
+                .shortMessage("88888888")
+                .dataCoding(24)
+                .esmClass(64)
+                .build();
+
+        CommonProcessor.MessagePart result = commonProcessor.getPartsOfMessage(event);
+
+        assertNotNull(result);
+        assertEquals(1, result.parts());
+        assertEquals(8, result.messageLength());
+    }
+
+    @Test
+    @DisplayName("Test hexadecimal-looking message preserves original bytes for data coding 24")
+    void processCandidatesForLongMessagesWithHexadecimalMessagePreservesOriginalBytes() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .validityPeriod(120)
+                .maxValidityPeriod(240)
+                .id(1)
+                .destAddrNpi(1)
+                .destAddrTon(1)
+                .sourceAddrNpi(1)
+                .sourceAddrTon(1)
+                .encodingGsm7(0)
+                .encodingUcs2(2)
+                .encodingIso88591(3)
+                .build();
+
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(settingsLoader.getSs7Settings(17)).thenReturn(Ss7Settings.builder()
+                .networkId(17)
+                .splitMessage(false)
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        String shortMessage = "AAAA";
+        byte[] originalBytes = EncodingUtils.encodeMessage(shortMessage, EncodingUtils.UCS2);
+        MessageEvent event = MessageEvent.builder()
+                .destNetworkType("GW")
+                .destNetworkId(17)
+                .destProtocol("SS7")
+                .shortMessage(shortMessage)
+                .messageBytes(originalBytes)
+                .messageLength(originalBytes.length)
+                .dataCoding(24)
+                .esmClass(3)
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        assertEquals(shortMessage, event.getShortMessage());
+        assertArrayEquals(originalBytes, event.getMessageBytes());
+        assertEquals(originalBytes.length, event.getMessageBytes().length);
+        assertEquals(originalBytes.length, event.getMessageLength());
+        assertNull(event.getMessageParts());
+    }
+
+    @Test
+    @DisplayName("Test hexadecimal message uses hexadecimal bytes for unknown data coding")
+    void processCandidatesForLongMessagesWithUnknownDataCodingUsesHexadecimalBytes() {
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .validityPeriod(120)
+                .maxValidityPeriod(240)
+                .id(1)
+                .destAddrNpi(1)
+                .destAddrTon(1)
+                .sourceAddrNpi(1)
+                .sourceAddrTon(1)
+                .encodingGsm7(0)
+                .encodingUcs2(2)
+                .encodingIso88591(3)
+                .build();
+
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(settingsLoader.getSs7Settings(17)).thenReturn(Ss7Settings.builder()
+                .networkId(17)
+                .splitMessage(false)
+                .build());
+        when(appProperties.getSplitMsgReferenceType()).thenReturn("8BIT");
+
+        MessageEvent event = MessageEvent.builder()
+                .destNetworkType("GW")
+                .destNetworkId(17)
+                .destProtocol("SS7")
+                .shortMessage("AAAA")
+                .messageBytes(new byte[]{})
+                .messageLength(2)
+                .dataCoding(14)
+                .esmClass(3)
+                .build();
+
+        commonProcessor.processCandidatesForLongMessages(event);
+
+        assertEquals("AAAA", event.getShortMessage());
+        assertEquals(2, event.getMessageBytes().length);
+        assertEquals((byte) 0xAA, event.getMessageBytes()[0]);
+        assertEquals((byte) 0xAA, event.getMessageBytes()[1]);
+        assertNull(event.getMessageParts());
     }
 
     static Stream<Arguments> longMessagesCandidatesParams() {
@@ -2278,6 +2763,55 @@ class CommonProcessorTest {
     }
 
     @Test
+    @DisplayName("processMessage flags an already-concatenated multipart message as splitForSmsc when the property is enabled")
+    void processMessageFlagsOriginConcatenatedMessageAsSplitForSmscWhenPropertyEnabled() {
+        when(appProperties.isSplitFlagForAllMultipart()).thenReturn(true);
+        primeRuleAndGateway();
+
+        MessageEvent messageEvent = buildOriginConcatenatedMessage();
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertTrue(messageEvent.isSplitForSmsc());
+    }
+
+    @Test
+    @DisplayName("processMessage keeps splitForSmsc false for an already-concatenated multipart message when the property is disabled")
+    void processMessageKeepsSplitForSmscFalseForOriginConcatenatedMessageWhenPropertyDisabled() {
+        when(appProperties.isSplitFlagForAllMultipart()).thenReturn(false);
+        primeRuleAndGateway();
+
+        MessageEvent messageEvent = buildOriginConcatenatedMessage();
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertFalse(messageEvent.isSplitForSmsc());
+    }
+
+    private MessageEvent buildOriginConcatenatedMessage() {
+        // Concatenation UDH (IEI 0x00): reference 0xAB, 2 total segments, this is segment 1
+        MessageEvent messageEvent = MessageEvent.builder()
+                .id(System.currentTimeMillis() + "-" + System.nanoTime())
+                .messageId(System.currentTimeMillis() + "-" + System.nanoTime())
+                .systemId("nmb_sp")
+                .originNetworkId(1)
+                .originNetworkType("SP")
+                .originProtocol("SMPP")
+                .destinationAddr("50599999999")
+                .sourceAddr("50588888888")
+                .shortMessage("First segment of a message concatenated at origin")
+                .dataCoding(0)
+                .esmClass(64)
+                .smscMessagePriority(GeneralSmscConstants.MEDIUM_PRIORITY)
+                .build();
+        messageEvent.setUdhBytes("050003AB0201".getBytes());
+        messageEvent.setUdhRaw(Set.of(new Udh("00", "03AB0201")));
+        messageEvent.setUdhLength(5);
+        return messageEvent;
+    }
+
+
+    @Test
     @DisplayName("processMessage should send failed CDR when no routing is found")
     void processMessageWhenNoRoutingThenSendFailedCdr() {
         MessageEvent messageEvent = getSingleMessage();
@@ -2328,7 +2862,31 @@ class CommonProcessorTest {
         assertEquals(destination.getNetworkId(), messageEvent.getDestNetworkId());
         assertEquals(GeneralSmscConstants.SMPP_PROTOCOL, messageEvent.getDestProtocol());
         assertEquals(64, messageEvent.getEsmClass());
+        verify(creditHandler).incrementCreditUsed(messageEvent.getOriginNetworkId(), 1);
         verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should account all message parts once")
+    void processMessageWithPartsThenAccountEveryPartOnce() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setMessageParts(List.of(
+                new com.paicbd.smsc.dto.MessagePart(),
+                new com.paicbd.smsc.dto.MessagePart()));
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+
+        when(routingMatcher.getRouting(messageEvent)).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
+        when(gateways.get(anyInt())).thenReturn(Gateway.builder()
+                .name("GW")
+                .requestDLR(RequestDelivery.NON_REQUEST_DLR.getValue())
+                .splitSmppType("TLV")
+                .build());
+
+        commonProcessor.processMessage(messageEvent);
+
+        verify(creditHandler).incrementCreditUsed(messageEvent.getOriginNetworkId(), 2);
     }
 
     @Test
@@ -2353,15 +2911,261 @@ class CommonProcessorTest {
         verify(routingMatcher).getRoutingForAlternative(messageEvent);
         verify(routingMatcher).getDestinationForAlternative(routingRule, messageEvent);
         verify(routingMatcher, never()).getRouting(any());
+        verifyNoInteractions(creditHandler);
         verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
     }
 
     @Test
-    @DisplayName("processMessage should fail when SIP destination has no registration and no fallback")
-    void processMessageWhenSipDestinationNotRegisteredAndNoFallbackThenSendFailedCdr() {
+    @DisplayName("processMessage should preserve SRI and PLMN data when selecting an alternative destination")
+    void processMessageWhenAlternativeDestinationIsSelectedThenPreserveSriAndPlmnData() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setImsi("748031234567890");
+        messageEvent.setNetworkNodeNumber("59899000000");
+        messageEvent.setNetworkNodeNumberNatureOfAddress(1);
+        messageEvent.setNetworkNodeNumberNumberingPlan(1);
+        messageEvent.setSourceImsi("748031234567891");
+        messageEvent.setSourceNetworkNodeNumber("59899000001");
+        messageEvent.setMccMncCharging("74803");
+
+        RoutingRule routingRule = getRuleWithActionsAndSs7Destination();
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+
+        Ss7Settings ss7Settings = Ss7Settings.builder()
+                .name("ss7")
+                .networkId(destination.getNetworkId())
+                .globalTitle("50588655545")
+                .globalTitleIndicator(UtilsEnum.GlobalTitleIndicator.GT0100)
+                .translationType(0)
+                .smscSsn(8)
+                .hlrSsn(6)
+                .mscSsn(8)
+                .mapVersion(3)
+                .splitMessage(true)
+                .build();
+
+        GeneralSettings generalSettings = GeneralSettings.builder()
+                .encodingGsm7(EncodingUtils.GSM7)
+                .encodingUcs2(EncodingUtils.UCS2)
+                .encodingIso88591(EncodingUtils.ISO88591)
+                .build();
+
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(routingMatcher.getDestinationForAlternative(routingRule, messageEvent)).thenReturn(destination);
+        when(settingsLoader.getSs7Settings(destination.getNetworkId())).thenReturn(ss7Settings);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(generalSettings);
+        when(appProperties.getTlvSccpCalledAddrSri()).thenReturn((short) -1);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals("748031234567890", messageEvent.getImsi());
+        assertEquals("59899000000", messageEvent.getNetworkNodeNumber());
+        assertEquals(1, messageEvent.getNetworkNodeNumberNatureOfAddress());
+        assertEquals(1, messageEvent.getNetworkNodeNumberNumberingPlan());
+        assertEquals("748031234567891", messageEvent.getSourceImsi());
+        assertEquals("59899000001", messageEvent.getSourceNetworkNodeNumber());
+        assertEquals("74803", messageEvent.getMccMncCharging());
+        assertEquals(destination.getNetworkId(), messageEvent.getDestNetworkId());
+        assertEquals(GeneralSmscConstants.SS7_PROTOCOL, messageEvent.getDestProtocol());
+
+        verify(routingMatcher).getRoutingForAlternative(messageEvent);
+        verify(routingMatcher).getDestinationForAlternative(routingRule, messageEvent);
+        verifyNoInteractions(creditHandler);
+        verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should honor explicit Retry Profile reroute without alternative destination")
+    void processMessageWhenRetryProfileRerouteThenUseExplicitDestination() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setRetryDestNetworkId("17,22");
+        messageEvent.setRetryProfileData(RetryProfileData.builder().rerouteNetworkId(30).build());
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        Gateway rerouteGateway = Gateway.builder()
+                .networkId(30)
+                .protocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .requestDLR(RequestDelivery.NON_REQUEST_DLR.getValue())
+                .build();
+
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(gateways.get(30)).thenReturn(rerouteGateway);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals(30, messageEvent.getDestNetworkId());
+        assertEquals(GeneralSmscConstants.SMPP_PROTOCOL, messageEvent.getDestProtocol());
+        assertEquals("GW", messageEvent.getDestNetworkType());
+        assertEquals("17,22", messageEvent.getRetryDestNetworkId());
+        assertNull(messageEvent.getRetryProfileData().getRerouteNetworkId());
+        verify(routingMatcher).getRoutingForAlternative(messageEvent);
+        verify(routingMatcher, never()).getDestinationForAlternative(any(), any());
+        verify(routingMatcher, never()).getRouting(any());
+        verifyNoInteractions(creditHandler);
+        verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should keep compatibility with legacy Retry Profile reroute marker")
+    void processMessageWhenLegacyRetryProfileRerouteExistsThenUseExplicitDestination() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.addCustomParam("_retry_profile_reroute_network_id", 30);
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        Gateway rerouteGateway = Gateway.builder()
+                .networkId(30)
+                .protocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .requestDLR(RequestDelivery.NON_REQUEST_DLR.getValue())
+                .build();
+
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(gateways.get(30)).thenReturn(rerouteGateway);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals(30, messageEvent.getDestNetworkId());
+        assertFalse(messageEvent.getCustomParams().containsKey("_retry_profile_reroute_network_id"));
+        verify(routingMatcher, never()).getDestinationForAlternative(any(), any());
+    }
+
+    @Test
+    @DisplayName("processMessage should resolve explicit Retry Profile reroute to SS7 outside the Routing Rule")
+    void processMessageWhenRetryProfileRerouteTargetsSs7ThenResolveSs7Settings() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setImsi("748031234567890");
+        messageEvent.setRetryProfileData(RetryProfileData.builder().rerouteNetworkId(24).build());
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        Ss7Settings ss7Settings = Ss7Settings.builder()
+                .networkId(24)
+                .name("SS7-REROUTE")
+                .protocol(GeneralSmscConstants.SS7_PROTOCOL)
+                .globalTitle("50588655545")
+                .globalTitleIndicator(UtilsEnum.GlobalTitleIndicator.GT0100)
+                .translationType(0)
+                .smscSsn(8)
+                .hlrSsn(6)
+                .mscSsn(8)
+                .mapVersion(3)
+                .splitMessage(false)
+                .build();
+
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(settingsLoader.getSs7Settings(24)).thenReturn(ss7Settings);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals(24, messageEvent.getDestNetworkId());
+        assertEquals(GeneralSmscConstants.SS7_PROTOCOL, messageEvent.getDestProtocol());
+        assertEquals("GW", messageEvent.getDestNetworkType());
+        assertEquals(ss7Settings.getGlobalTitle(), messageEvent.getGlobalTitle());
+        assertEquals("748031234567890", messageEvent.getImsi());
+        assertNull(messageEvent.getRetryProfileData().getRerouteNetworkId());
+        verify(routingMatcher, never()).getDestinationForAlternative(any(), any());
+        verifyNoInteractions(creditHandler);
+    }
+
+    @Test
+    @DisplayName("processMessage should fail explicit Retry Profile reroute when target network does not exist")
+    void processMessageWhenRetryProfileRerouteTargetDoesNotExistThenFailWithoutAlternative() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setRetryProfileData(RetryProfileData.builder().rerouteNetworkId(999).build());
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals(ErrorCodes.NOT_DESTINATION, messageEvent.getErrorCode());
+        assertNull(messageEvent.getRetryProfileData().getRerouteNetworkId());
+        verify(routingMatcher, never()).getDestinationForAlternative(any(), any());
+        verifyNoInteractions(creditHandler);
+        verify(kafkaTemplate).send(eq(KafkaTopicsConstants.CDR_TOPIC), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should retry every multipart part when configured")
+    void processMessageWhenRetryAllPartsThenKeepEveryPart() {
+        MessageEvent messageEvent = getMultipartRetryMessage();
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        routingRule.setRetryAllParts(true);
+        prepareMultipartRetryRouting(messageEvent, routingRule);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertTrue(messageEvent.isRetryAllParts());
+        assertEquals(List.of(1, 2, 3), messageEvent.getMessageParts().stream()
+                .map(MessagePart::getSegmentSequence)
+                .toList());
+        verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should retry only failed and pending multipart parts when configured")
+    void processMessageWhenRetryPendingPartsThenRemoveSuccessfulParts() {
+        MessageEvent messageEvent = getMultipartRetryMessage();
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        routingRule.setRetryAllParts(false);
+        prepareMultipartRetryRouting(messageEvent, routingRule);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertFalse(messageEvent.isRetryAllParts());
+        assertEquals(List.of(2, 3), messageEvent.getMessageParts().stream()
+                .map(MessagePart::getSegmentSequence)
+                .toList());
+        assertTrue(messageEvent.getMessageParts().stream()
+                .noneMatch(MessagePart::isSent));
+        verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should not retry a multipart message when every part was successful")
+    void processMessageWhenEveryPartWasSentThenDoNotPublishRetry() {
+        MessageEvent messageEvent = getMultipartRetryMessage();
+        messageEvent.getMessageParts().forEach(part -> part.setSent(true));
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        routingRule.setRetryAllParts(false);
+        prepareMultipartRetryRouting(messageEvent, routingRule);
+
+        commonProcessor.processMessage(messageEvent);
+
+        verifyNoInteractions(creditHandler);
+        verify(kafkaTemplate, never()).send(anyString(), anyString());
+    }
+
+    private MessageEvent getMultipartRetryMessage() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setMessageParts(List.of(
+                MessagePart.builder().segmentSequence(1).sent(true).build(),
+                MessagePart.builder().segmentSequence(2).build(),
+                MessagePart.builder().segmentSequence(3).build()));
+        return messageEvent;
+    }
+
+    private void prepareMultipartRetryRouting(MessageEvent messageEvent, RoutingRule routingRule) {
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(routingMatcher.getDestinationForAlternative(routingRule, messageEvent)).thenReturn(destination);
+        when(gateways.get(anyInt())).thenReturn(Gateway.builder()
+                .name("GW")
+                .requestDLR(RequestDelivery.NON_REQUEST_DLR.getValue())
+                .splitSmppType("TLV")
+                .build());
+    }
+
+    @Test
+    @DisplayName("processMessage should fallback to the SMPP destination when the SIP registration is not active")
+    void processMessageWhenSipRegistrationIsInactiveThenFallbackToSmppDestination() {
         MessageEvent messageEvent = getSingleMessage();
         RoutingRule routingRule = getRuleWithActionsAndSipDestination();
-        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+        RoutingRule.Destination sipDestination = routingRule.getDestination().getFirst();
+        RoutingRule.Destination smppDestination = routingRule.getDestination().get(1);
 
         // An inactive registration is discarded (treated as not registered)
         MessageRegister inactiveRegistration = MessageRegister.builder()
@@ -2371,15 +3175,21 @@ class CommonProcessorTest {
                 .build();
 
         when(routingMatcher.getRouting(any())).thenReturn(routingRule);
-        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(sipDestination);
         when(scyllaManager.getSipRegistrationByMsisdn(anyString())).thenReturn(inactiveRegistration);
-        when(routingMatcher.validateAndGetNextNonSipDestination(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class), nullable(MessageRegister.class)))
-                .thenReturn(null);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        when(gateways.get(anyInt())).thenReturn(Gateway.builder()
+                .name("GW")
+                .requestDLR(RequestDelivery.TRANSPARENT.getValue())
+                .splitSmppType("TLV")
+                .build());
+        this.delegateProtocolValidationToRealMatcher();
 
         commonProcessor.processMessage(messageEvent);
 
-        assertEquals(ErrorCodes.NOT_DESTINATION_ADDR_REGISTERED, messageEvent.getErrorCode());
-        verify(kafkaTemplate).send(eq(KafkaTopicsConstants.CDR_TOPIC), anyString());
+        assertEquals(smppDestination.getNetworkId(), messageEvent.getDestNetworkId());
+        assertEquals(GeneralSmscConstants.SMPP_PROTOCOL, messageEvent.getDestProtocol());
+        assertFalse(messageEvent.isSipMessageSupported());
     }
 
     @Test
@@ -2398,8 +3208,7 @@ class CommonProcessorTest {
         when(routingMatcher.getRouting(any())).thenReturn(routingRule);
         when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(sipDestination);
         when(scyllaManager.getSipRegistrationByMsisdn(anyString())).thenReturn(registerData);
-        when(routingMatcher.validateAndGetNextNonSipDestination(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class), nullable(MessageRegister.class)))
-                .thenReturn(sipDestination);
+        this.delegateProtocolValidationToRealMatcher();
         when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
         when(sipGatewaysConcurrentMap.get(anyInt())).thenReturn(SipGateways.builder()
                 .networkId(sipDestination.getNetworkId())
@@ -2410,6 +3219,92 @@ class CommonProcessorTest {
 
         assertEquals(GeneralSmscConstants.SIP_PROTOCOL, messageEvent.getDestProtocol());
         verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should fail when HTTP2 destination has no UE context and no fallback")
+    void processMessageWhenHttp2DestinationNotRegisteredAndNoFallbackThenSendFailedCdr() {
+        MessageEvent messageEvent = getSingleMessage();
+        RoutingRule routingRule = getRuleWithActionsAndHttp2Destination();
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
+        when(routingMatcher.validateProtocolWithRegisterData(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class)))
+                .thenReturn(null);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals(ErrorCodes.NOT_DESTINATION_ADDR_REGISTERED, messageEvent.getErrorCode());
+        verify(kafkaTemplate).send(eq(KafkaTopicsConstants.CDR_TOPIC), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should keep HTTP2 destination when the UE context exists")
+    void processMessageWhenHttp2DestinationRegisteredThenKeepHttp2Destination() {
+        MessageEvent messageEvent = getSingleMessage();
+        // pre-set message parts so the message does not enter the long-message split path (getPartsOfMessage),
+        // keeping this test focused on the HTTP2 routing decision and the HTTP2 gateway name lookup
+        messageEvent.setMessageParts(List.of(new MessagePart()));
+        RoutingRule routingRule = getRuleWithActionsAndHttp2Destination();
+        RoutingRule.Destination http2Destination = routingRule.getDestination().getFirst();
+
+        UeSmsContextData registerData = new UeSmsContextData();
+        registerData.setSupi("imsi-001010000000001");
+
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(http2Destination);
+        when(scyllaManager.getActiveSmsfUeSmsContextByGpsi(anyString())).thenReturn(registerData);
+        this.delegateProtocolValidationToRealMatcher();
+        when(http2GatewayMap.get(anyInt())).thenReturn(Http2Gateway.builder()
+                .networkId(http2Destination.getNetworkId())
+                .name("http2Gateways")
+                .build());
+
+        commonProcessor.processMessage(messageEvent);
+
+        // The new code keeps the HTTP2 destination and resolves the HTTP2 gateway name for the CDR
+        assertEquals(http2Destination.getNetworkId(), messageEvent.getDestNetworkId());
+        assertEquals(GeneralSmscConstants.HTTP2_PROTOCOL, messageEvent.getDestProtocol());
+        assertEquals("http2Gateways", messageEvent.getDestNetworkName());
+        verify(scyllaManager).getActiveSmsfUeSmsContextByGpsi(messageEvent.getDestinationAddr());
+        verify(routingMatcher).validateProtocolWithRegisterData(any(RoutingRule.Destination.class), anyList(), any(MessageEvent.class));
+    }
+
+    @Test
+    @DisplayName("processMessage should fallback to the SIP destination when the UE has no SMSF context but is SIP registered")
+    void processMessageWhenHttp2DestinationNotRegisteredThenFallbackToRegisteredSipDestination() {
+        MessageEvent messageEvent = getSingleMessage();
+        RoutingRule routingRule = getRuleWithActionsAndHttp2AndSipDestinations();
+        RoutingRule.Destination http2Destination = routingRule.getDestination().getFirst();
+        RoutingRule.Destination sipDestination = routingRule.getDestination().get(1);
+
+        MessageRegister registerData = MessageRegister.builder()
+                .msisdn("50599999999")
+                .aor("sip:user@domain")
+                .regEventState(RegEventState.ACTIVE)
+                .build();
+
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(http2Destination);
+        when(scyllaManager.getActiveSmsfUeSmsContextByGpsi(anyString())).thenReturn(null);
+        when(scyllaManager.getSipRegistrationByMsisdn(anyString())).thenReturn(registerData);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        when(sipGatewaysConcurrentMap.get(anyInt())).thenReturn(SipGateways.builder()
+                .networkId(sipDestination.getNetworkId())
+                .name("sipGateways")
+                .build());
+        this.delegateProtocolValidationToRealMatcher();
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals(sipDestination.getNetworkId(), messageEvent.getDestNetworkId());
+        assertEquals(GeneralSmscConstants.SIP_PROTOCOL, messageEvent.getDestProtocol());
+        assertEquals("sipGateways", messageEvent.getDestNetworkName());
+        assertEquals("sip:user@domain", messageEvent.getDestination());
+        assertTrue(messageEvent.isSipMessageSupported());
+        verify(scyllaManager).getActiveSmsfUeSmsContextByGpsi(messageEvent.getDestinationAddr());
+        verify(scyllaManager).getSipRegistrationByMsisdn(messageEvent.getDestinationAddr());
     }
 
     @Test
@@ -2432,22 +3327,28 @@ class CommonProcessorTest {
         commonProcessor.processMessage(messageEvent);
 
         assertTrue(messageEvent.isDiameterCharging());
+        assertFalse(messageEvent.isDestinationCharging());
+        assertNull(messageEvent.getMccMncCharging());
+        verify(scyllaManager, never()).findPlmnByMsisdn(anyString());
+        verify(creditHandler).incrementCreditUsed(messageEvent.getOriginNetworkId(), 1);
         ArgumentCaptor<String> topicCaptor = ArgumentCaptor.forClass(String.class);
         verify(kafkaTemplate).send(topicCaptor.capture(), anyString());
         assertEquals(KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority()), topicCaptor.getValue());
     }
 
     @Test
-    @DisplayName("processMessage should not publish to charging topic for a retry even when diameter charging applies")
-    void processMessageWhenDiameterChargingAndRetryThenPublishToDestinationTopic() {
+    @DisplayName("processMessage should delegate ECUR PLMN lookup to Diameter")
+    void processMessageWhenEcurPlmnLookupIsEnabledThenDelegateLookupToDiameter() {
         MessageEvent messageEvent = getSingleMessage();
-        messageEvent.setRetry(true);
         RoutingRule routingRule = getRuleWithActionsAndDiameterDestination();
         routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setDestinationCharging(false);
+        routingRule.setPlmnLookupEnabled(true);
         RoutingRule.Destination destination = routingRule.getDestination().getFirst();
 
-        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
-        when(routingMatcher.getDestinationForAlternative(routingRule, messageEvent)).thenReturn(destination);
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
         when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
         when(diameterGatewayMap.get(anyInt())).thenReturn(DiameterConfig.builder()
                 .networkId(destination.getNetworkId())
@@ -2457,9 +3358,303 @@ class CommonProcessorTest {
 
         commonProcessor.processMessage(messageEvent);
 
+        assertEquals(ChargingType.ECUR, messageEvent.getChargingType());
+        assertFalse(messageEvent.isDestinationCharging());
+        assertNull(messageEvent.getMccMncCharging());
+        verify(scyllaManager, never()).findPlmnByMsisdn(anyString());
+        verify(kafkaTemplate).send(
+                eq(KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority())), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should send source charging SRI to the selected SS7 destination")
+    void processMessageWhenSourceChargingRequiresSriThenPublishToSs7() {
+        MessageEvent messageEvent = getSingleMessage();
+        RoutingRule routingRule = getRuleWithActionsAndSs7Destination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setPlmnLookupEnabled(true);
+        routingRule.setSriForCharging(true);
+        routingRule.setDestinationCharging(false);
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+        routingRule.setNetworkIdSriForCharging(destination.getNetworkId());
+
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
+        when(settingsLoader.getSs7Settings(anyInt())).thenReturn(Ss7Settings.builder()
+                .networkId(destination.getNetworkId())
+                .globalTitle("50588655545")
+                .globalTitleIndicator(UtilsEnum.GlobalTitleIndicator.GT0100)
+                .translationType(0)
+                .smscSsn(8)
+                .hlrSsn(6)
+                .mscSsn(8)
+                .mapVersion(3)
+                .build());
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        when(appProperties.getTlvSccpCalledAddrSri()).thenReturn((short) -1);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertTrue(messageEvent.isPlmnLookupEnabled());
+        assertTrue(messageEvent.isSriForCharging());
+        assertFalse(messageEvent.isDestinationCharging());
+        // SS7 selects the charging SRI subscriber from destinationCharging.
+        assertEquals(messageEvent.getDestinationAddr(), messageEvent.getMsisdn());
+        assertNull(messageEvent.getMccMncCharging());
+        verify(scyllaManager, never()).findPlmnByMsisdn(anyString());
+        verify(kafkaTemplate).send(
+                eq(KafkaUtils.getSs7ChargingDestinationTopic(
+                        destination.getNetworkId(), messageEvent.getSmscMessagePriority())), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should use the received CgPA without SRI when an MO source pays")
+    void processMessageWhenMoSourcePaysThenUseCgpaAndPublishToCharging() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setMoMessage(true);
+        messageEvent.setOriginNetworkType("GW");
+        messageEvent.setSccpCallingPartyAddress("50577770000");
+        RoutingRule routingRule = getRuleWithActionsAndSs7Destination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setPlmnLookupEnabled(true);
+        routingRule.setSriForCharging(true);
+        routingRule.setDestinationCharging(false);
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
+        when(settingsLoader.getSs7Settings(anyInt())).thenReturn(Ss7Settings.builder()
+                .networkId(destination.getNetworkId())
+                .globalTitle("50588655545")
+                .globalTitleIndicator(UtilsEnum.GlobalTitleIndicator.GT0100)
+                .translationType(0)
+                .smscSsn(8)
+                .hlrSsn(6)
+                .mscSsn(8)
+                .mapVersion(3)
+                .build());
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        when(appProperties.getTlvSccpCalledAddrSri()).thenReturn((short) -1);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals("50577770000", messageEvent.getSourceNetworkNodeNumber());
+        assertNull(messageEvent.getSourceImsi());
+        assertFalse(messageEvent.isSriForCharging());
+        verify(scyllaManager, never()).findPlmnByMsisdn(anyString());
+        verify(kafkaTemplate).send(
+                eq(KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority())), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should send destination charging SRI to the selected SS7 destination")
+    void processMessageWhenDestinationChargingRequiresSriThenPublishToSs7() {
+        MessageEvent messageEvent = getSingleMessage();
+        RoutingRule routingRule = getRuleWithActionsAndSs7Destination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setPlmnLookupEnabled(true);
+        routingRule.setSriForCharging(true);
+        routingRule.setNetworkIdSriForCharging(55);
+        routingRule.setDestinationCharging(true);
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
+        when(settingsLoader.getSs7Settings(anyInt())).thenReturn(Ss7Settings.builder()
+                .networkId(destination.getNetworkId())
+                .globalTitle("50588655545")
+                .globalTitleIndicator(UtilsEnum.GlobalTitleIndicator.GT0100)
+                .translationType(0)
+                .smscSsn(8)
+                .hlrSsn(6)
+                .mscSsn(8)
+                .mapVersion(3)
+                .build());
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        when(appProperties.getTlvSccpCalledAddrSri()).thenReturn((short) -1);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertTrue(messageEvent.isDestinationCharging());
+        assertEquals(messageEvent.getDestinationAddr(), messageEvent.getMsisdn());
+        assertEquals(messageEvent.getDestAddrTon(), messageEvent.getAddressNatureMsisdn());
+        assertEquals(messageEvent.getDestAddrNpi(), messageEvent.getNumberingPlanMsisdn());
+        verify(scyllaManager, never()).findPlmnByMsisdn(anyString());
+        verify(kafkaTemplate).send(
+                eq(KafkaUtils.getSs7ChargingDestinationTopic(55, messageEvent.getSmscMessagePriority())), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should reuse previous charging network data when retry selects another route")
+    void processMessageWhenRetrySelectsAnotherRouteThenReusePreviousChargingNetworkData() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setSourceImsi("710730123456789");
+        messageEvent.setSourceNetworkNodeNumber("50588880000");
+        RoutingRule routingRule = getRuleWithActionsAndSs7Destination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setPlmnLookupEnabled(true);
+        routingRule.setSriForCharging(true);
+        routingRule.setDestinationCharging(false);
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(routingMatcher.getDestinationForAlternative(routingRule, messageEvent)).thenReturn(destination);
+        when(settingsLoader.getSs7Settings(anyInt())).thenReturn(Ss7Settings.builder()
+                .networkId(destination.getNetworkId())
+                .globalTitle("50588655545")
+                .globalTitleIndicator(UtilsEnum.GlobalTitleIndicator.GT0100)
+                .translationType(0)
+                .smscSsn(8)
+                .hlrSsn(6)
+                .mscSsn(8)
+                .mapVersion(3)
+                .build());
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        when(appProperties.getTlvSccpCalledAddrSri()).thenReturn((short) -1);
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertEquals("710730123456789", messageEvent.getSourceImsi());
+        assertEquals("50588880000", messageEvent.getSourceNetworkNodeNumber());
+        assertFalse(messageEvent.isSriForCharging());
+        verify(scyllaManager, never()).findPlmnByMsisdn(anyString());
+        verify(kafkaTemplate).send(
+                eq(KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority())), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should use the charging SRI gateway without changing the real destination")
+    void processMessageWhenRealDestinationIsNotSs7ThenPublishSriToConfiguredGateway() {
+        MessageEvent messageEvent = getSingleMessage();
+        RoutingRule routingRule = getRuleWithActionsAndDiameterDestination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setPlmnLookupEnabled(true);
+        routingRule.setSriForCharging(true);
+        routingRule.setNetworkIdSriForCharging(55);
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+
+        when(routingMatcher.getRouting(any())).thenReturn(routingRule);
+        when(routingMatcher.getDestinationByRouting(routingRule)).thenReturn(destination);
+        when(diameterGatewayMap.get(anyInt())).thenReturn(DiameterConfig.builder()
+                .networkId(destination.getNetworkId())
+                .name("diameter")
+                .build());
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+
+        commonProcessor.processMessage(messageEvent);
+
+        assertTrue(messageEvent.isSriForCharging());
+        assertEquals(destination.getNetworkId(), messageEvent.getDestNetworkId());
+        assertEquals(destination.getProtocol(), messageEvent.getDestProtocol());
+        verify(kafkaTemplate).send(
+                eq(KafkaUtils.getSs7ChargingDestinationTopic(55, messageEvent.getSmscMessagePriority())), anyString());
+        verify(kafkaTemplate, never()).send(eq(KafkaTopicsConstants.CDR_TOPIC), anyString());
+    }
+
+    @Test
+    @DisplayName("processMessage should keep direct destination routing for IEC retries")
+    void processMessageWhenDiameterChargingAndIecRetryThenPublishToDestinationTopic() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        RoutingRule routingRule = getRuleWithActionsAndDiameterDestination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.IEC);
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(routingMatcher.getDestinationForAlternative(routingRule, messageEvent)).thenReturn(destination);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+
+        when(diameterGatewayMap.get(anyInt()))
+                .thenReturn(DiameterConfig.builder()
+                                .networkId(destination.getNetworkId())
+                                .name("diameter")
+                                .globalTitle("50588776655")
+                                .build()
+                );
+
+        commonProcessor.processMessage(messageEvent);
+        verifyNoInteractions(creditHandler);
         ArgumentCaptor<String> topicCaptor = ArgumentCaptor.forClass(String.class);
         verify(kafkaTemplate).send(topicCaptor.capture(), anyString());
-        assertNotEquals(KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority()), topicCaptor.getValue());
+        assertEquals(KafkaUtils.getMessageDestinationTopic(messageEvent), topicCaptor.getValue());
+    }
+
+    @Test
+    @DisplayName("processMessage should send an ECUR retry to Diameter charging before the alternative destination")
+    void processMessageWhenDiameterChargingAndEcurRetryThenPublishToChargingTopic() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setImsi("710730123456789");
+        messageEvent.setNetworkNodeNumber("50588880000");
+        messageEvent.setSourceImsi("710730123456788");
+        messageEvent.setSourceNetworkNodeNumber("50588880001");
+        messageEvent.setMccMncCharging("71001");
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setPlmnLookupEnabled(true);
+        RoutingRule.Destination destination = routingRule.getDestination().getFirst();
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(routingMatcher.getDestinationForAlternative(routingRule, messageEvent)).thenReturn(destination);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        when(gateways.get(destination.getNetworkId()))
+                .thenReturn(Gateway.builder()
+                                .networkId(destination.getNetworkId())
+                                .protocol(destination.getProtocol())
+                                .requestDLR(RequestDelivery.NON_REQUEST_DLR.getValue())
+                                .build()
+                );
+
+        commonProcessor.processMessage(messageEvent);
+
+        verifyNoInteractions(creditHandler);
+        ArgumentCaptor<String> topicCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(topicCaptor.capture(), anyString());
+        assertEquals(KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority()), topicCaptor.getValue());
+        assertEquals(destination.getNetworkId(), messageEvent.getDestNetworkId());
+        assertEquals(destination.getProtocol(), messageEvent.getDestProtocol());
+        assertEquals("710730123456789", messageEvent.getImsi());
+        assertEquals("50588880000", messageEvent.getNetworkNodeNumber());
+        assertEquals("710730123456788", messageEvent.getSourceImsi());
+        assertEquals("50588880001", messageEvent.getSourceNetworkNodeNumber());
+        assertEquals("71001", messageEvent.getMccMncCharging());
+    }
+
+    @Test
+    @DisplayName("processMessage should send an ECUR Retry Profile reroute to Diameter charging")
+    void processMessageWhenEcurRetryProfileRerouteThenPublishToChargingTopic() {
+        MessageEvent messageEvent = getSingleMessage();
+        messageEvent.setRetry(true);
+        messageEvent.setRetryProfileData(RetryProfileData.builder().rerouteNetworkId(30).build());
+        RoutingRule routingRule = getRuleWithActionsAndSmppDestination();
+        routingRule.setDiameterCharging(true);
+        routingRule.setChargingType(ChargingType.ECUR);
+        routingRule.setPlmnLookupEnabled(true);
+        Gateway rerouteGateway = Gateway.builder()
+                .networkId(30)
+                .protocol(GeneralSmscConstants.SMPP_PROTOCOL)
+                .requestDLR(RequestDelivery.NON_REQUEST_DLR.getValue())
+                .build();
+
+        when(routingMatcher.getRoutingForAlternative(messageEvent)).thenReturn(routingRule);
+        when(gateways.get(30)).thenReturn(rerouteGateway);
+        when(settingsLoader.getSmppHttpSettings()).thenReturn(new GeneralSettings());
+        commonProcessor.processMessage(messageEvent);
+        ArgumentCaptor<String> topicCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(topicCaptor.capture(), anyString());
+
+        assertEquals(KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority()), topicCaptor.getValue());
+
+        assertEquals(30, messageEvent.getDestNetworkId());
+        assertNull(messageEvent.getRetryProfileData().getRerouteNetworkId());
+
+        verifyNoInteractions(creditHandler);
     }
 
     @Test
@@ -2624,16 +3819,18 @@ class CommonProcessorTest {
                 KafkaUtils.getChargingTopicPriority(dlrEvent.getSmscMessagePriority())));
     }
 
-    @Test
+    @ParameterizedTest
+    @ValueSource(strings = {"DELIVRD", "UNDELIV"})
     @DisplayName("processDlr should process a SIP DLR and publish it when the correlation exists")
-    void processDlrWhenSipOriginAndCorrelationExistsThenPublishDlr() {
-        MessageEvent dlrEvent = buildDlrToProcessAction(GeneralSmscConstants.SIP_PROTOCOL, "DELIVRD");
-        dlrEvent.setErrorCode(0);
+    void processDlrWhenSipOriginAndCorrelationExistsThenPublishDlr(String status) {
+        MessageEvent dlrEvent = buildDlrToProcessAction(GeneralSmscConstants.SIP_PROTOCOL, status);
+        dlrEvent.setMessageId(null);
+        dlrEvent.setErrorCode("UNDELIV".equals(status) ? 30 : null);
 
         MessageEvent originalMessage = MessageEvent.builder()
                 .id(System.currentTimeMillis() + "-" + System.nanoTime())
-                .messageId(System.currentTimeMillis() + "-" + System.nanoTime())
-                .originProtocol(GeneralSmscConstants.HTTP_PROTOCOL)
+                .messageId("submit-sm-id-123")
+                .originProtocol(GeneralSmscConstants.SMPP_PROTOCOL)
                 .originNetworkType("SP")
                 .originNetworkId(1)
                 .destProtocol(GeneralSmscConstants.SIP_PROTOCOL)
@@ -2651,7 +3848,15 @@ class CommonProcessorTest {
         commonProcessor.processDlr(dlrEvent);
 
         verify(scyllaManager).deleteFromTable(anyString(), anyString());
-        verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+        ArgumentCaptor<String> eventCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(eq(KafkaTopicsConstants.SMPP_DLR_TOPIC), eventCaptor.capture());
+        MessageEvent published = Converter.stringToObject(eventCaptor.getValue(), MessageEvent.class);
+        assertEquals("submit-sm-id-123", published.getMessageId());
+        assertEquals(status, published.getStatus());
+        assertTrue(published.getShortMessage().startsWith("id:submit-sm-id-123 "));
+        assertTrue(published.getShortMessage().contains("stat:" + status));
+        assertEquals(status, published.toCdr(UtilsEnum.Module.SMPP_SERVER,
+                UtilsEnum.MessageType.DELIVER, UtilsEnum.CdrStatus.SUCCESS).comment());
     }
     @Test
     @DisplayName("processDlr should skip SIP DLR when correlated message is not the final split segment")
@@ -2695,6 +3900,7 @@ class CommonProcessorTest {
     void processDlrWhenSipOriginAndFinalSplitSegmentThenPublishDlr() {
         MessageEvent dlrEvent = buildDlrToProcessAction(GeneralSmscConstants.SIP_PROTOCOL, "DELIVRD");
         dlrEvent.setDeliverSmId("sip-call-id-segment-2");
+        dlrEvent.setMessageId(null);
         dlrEvent.setErrorCode(0);
 
         MessageEvent originalMessage = MessageEvent.builder()
@@ -2724,7 +3930,11 @@ class CommonProcessorTest {
         commonProcessor.processDlr(dlrEvent);
 
         verify(scyllaManager).deleteFromTable(anyString(), eq("sip-call-id-segment-2"));
-        verify(kafkaTemplate, atLeastOnce()).send(anyString(), anyString());
+        ArgumentCaptor<String> eventCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(eq(KafkaTopicsConstants.HTTP_DLR_TOPIC), eventCaptor.capture());
+        MessageEvent published = Converter.stringToObject(eventCaptor.getValue(), MessageEvent.class);
+        assertEquals("parent-message-id", published.getMessageId());
+        assertTrue(published.getShortMessage().startsWith("id:parent-message-id "));
     }
 
     @Test
@@ -2732,6 +3942,66 @@ class CommonProcessorTest {
     void processDlrWhenSipOriginAndCorrelationMissingThenDoNothing() {
         MessageEvent dlrEvent = buildDlrToProcessAction(GeneralSmscConstants.SIP_PROTOCOL, "DELIVRD");
         when(scyllaManager.selectFromTable(anyString(), anyString())).thenReturn(null);
+
+        commonProcessor.processDlr(dlrEvent);
+
+        verify(scyllaManager, never()).deleteFromTable(anyString(), anyString());
+        verifyNoInteractions(kafkaTemplate);
+    }
+
+    @Test
+    @DisplayName("processDlr should correlate an HTTP2 DLR and publish it to the original HTTP service provider")
+    void processDlrWhenHttp2CorrelationExistsThenPublishToOriginalHttpOrigin() {
+        MessageEvent dlrEvent = buildDlrToProcessAction(GeneralSmscConstants.HTTP2_PROTOCOL, "DELIVRD");
+        dlrEvent.setOriginNetworkType("GW");
+        dlrEvent.setErrorCode(0);
+        String key = dlrEvent.getDeliverSmId();
+        MessageEvent originalMessage = buildSmsfCorrelatedMessage(key, GeneralSmscConstants.HTTP_PROTOCOL, "SP", 3);
+        when(scyllaManager.selectFromTable(com.paicbd.smsc.scylla.ScyllaTablesConstants.SMSF_SUBMIT_SM_RESULT_TABLE, key)).thenReturn(originalMessage.toString());
+
+        commonProcessor.processDlr(dlrEvent);
+
+        verify(scyllaManager).deleteFromTable(com.paicbd.smsc.scylla.ScyllaTablesConstants.SMSF_SUBMIT_SM_RESULT_TABLE, key);
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(eq(KafkaTopicsConstants.HTTP_DLR_TOPIC), payloadCaptor.capture());
+        MessageEvent published = Converter.stringToObject(payloadCaptor.getValue(), MessageEvent.class);
+        assertTrue(published.isDlr());
+        assertEquals("DELIVRD", published.getStatus());
+        assertEquals(0, published.getErrorCode());
+        assertEquals(key, published.getDeliverSmId());
+        assertEquals(GeneralSmscConstants.HTTP_PROTOCOL, published.getDestProtocol());
+        assertEquals(3, published.getDestNetworkId());
+    }
+
+    @Test
+    @DisplayName("processDlr should publish a correlated HTTP2 DLR to the original HTTP2 gateway")
+    void processDlrWhenOriginalProtocolIsHttp2ThenPublishToSmsfTopic() {
+        MessageEvent dlrEvent = buildDlrToProcessAction(GeneralSmscConstants.HTTP2_PROTOCOL, "UNDELIV");
+        dlrEvent.setOriginNetworkType("GW");
+        dlrEvent.setErrorCode(64);
+        String key = dlrEvent.getDeliverSmId();
+        MessageEvent originalMessage = buildSmsfCorrelatedMessage(key, GeneralSmscConstants.HTTP2_PROTOCOL, "GW", 11);
+        originalMessage.setSource("imsi-460000203924736");
+        originalMessage.setDestination("imsi-460000203924737");
+        when(scyllaManager.selectFromTable(com.paicbd.smsc.scylla.ScyllaTablesConstants.SMSF_SUBMIT_SM_RESULT_TABLE, key)).thenReturn(originalMessage.toString());
+
+        commonProcessor.processDlr(dlrEvent);
+
+        ArgumentCaptor<String> payloadCaptor = ArgumentCaptor.forClass(String.class);
+        verify(kafkaTemplate).send(eq("11" + KafkaTopicsConstants.SMSF_MEDIUM_MESSAGE_TOPIC_SUFFIX), payloadCaptor.capture());
+        MessageEvent published = Converter.stringToObject(payloadCaptor.getValue(), MessageEvent.class);
+        assertTrue(published.isDlr());
+        assertEquals("UNDELIV", published.getStatus());
+        assertEquals(64, published.getErrorCode());
+        assertEquals("imsi-460000203924736", published.getDestination());
+        assertEquals(GeneralSmscConstants.HTTP2_PROTOCOL, published.getDestProtocol());
+    }
+
+    @Test
+    @DisplayName("processDlr should not publish an HTTP2 DLR when its SMSF correlation is missing")
+    void processDlrWhenHttp2CorrelationIsMissingThenDoNothing() {
+        MessageEvent dlrEvent = buildDlrToProcessAction(GeneralSmscConstants.HTTP2_PROTOCOL, "DELIVRD");
+        when(scyllaManager.selectFromTable(com.paicbd.smsc.scylla.ScyllaTablesConstants.SMSF_SUBMIT_SM_RESULT_TABLE, dlrEvent.getDeliverSmId())).thenReturn(null);
 
         commonProcessor.processDlr(dlrEvent);
 
@@ -2791,5 +4061,27 @@ class CommonProcessorTest {
                 "",
                 GeneralSmscConstants.MEDIUM_PRIORITY
         );
+    }
+
+    private static MessageEvent buildSmsfCorrelatedMessage(String messageId, String originProtocol, String originNetworkType, int originNetworkId) {
+        return MessageEvent.builder()
+                .id(messageId)
+                .messageId(messageId)
+                .parentId(messageId)
+                .originProtocol(originProtocol)
+                .originNetworkType(originNetworkType)
+                .originNetworkId(originNetworkId)
+                .destProtocol(GeneralSmscConstants.HTTP2_PROTOCOL)
+                .destNetworkType("GW")
+                .destNetworkId(12)
+                .sourceAddr("50550001234")
+                .destinationAddr("50587654321")
+                .dataCoding(0)
+                .registeredDelivery(RequestDelivery.REQUEST_DLR.getValue())
+                .shortMessage("SMSF delivery report test")
+                .smscMessagePriority(GeneralSmscConstants.MEDIUM_PRIORITY)
+                .applyForRefund(false)
+                .process(true)
+                .build();
     }
 }

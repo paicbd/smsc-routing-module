@@ -16,7 +16,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 import java.util.Collections;
 import java.util.List;
@@ -38,7 +38,7 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class SettingsLoaderTest {
     @Mock
-    JedisCluster jedisCluster;
+    RedisManager redisManager;
 
     @Mock
     ConcurrentMap<Integer, Ss7Settings> ss7SettingsMap;
@@ -53,13 +53,13 @@ class SettingsLoaderTest {
     @BeforeEach
     void setUp() {
         ss7SettingsMap = spy(new ConcurrentHashMap<>());
-        settingsLoader = new SettingsLoader(jedisCluster, ss7SettingsMap, commonSettingsMap);
+        settingsLoader = new SettingsLoader(redisManager, ss7SettingsMap, commonSettingsMap);
     }
 
     @Test
     void initWhenStringGeneralSettingsFromRedisIsNullThenGeneralSettingsIsNull() {
-        when(jedisCluster.hget(GeneralSmscConstants.GENERAL_SETTINGS_HASH_NAME, GeneralSmscConstants.GENERAL_SETTINGS_SMPP_HTTP_CONFIG_KEY)).thenReturn(null);
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME)).thenReturn(Collections.emptyMap());
+        when(redisManager.hget(GeneralSmscConstants.GENERAL_SETTINGS_HASH_NAME, GeneralSmscConstants.GENERAL_SETTINGS_SMPP_HTTP_CONFIG_KEY)).thenReturn(null);
+        when(redisManager.hgetAll(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME)).thenReturn(Collections.emptyMap());
 
         settingsLoader.init();
 
@@ -90,8 +90,8 @@ class SettingsLoaderTest {
                 .globalTitle("GT100")
                 .build();
 
-        when(jedisCluster.hget(GeneralSmscConstants.GENERAL_SETTINGS_HASH_NAME, GeneralSmscConstants.GENERAL_SETTINGS_SMPP_HTTP_CONFIG_KEY)).thenReturn(generalSettings.toString());
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME)).thenReturn(Collections.singletonMap("1", ss7Settings.toString()));
+        when(redisManager.hget(GeneralSmscConstants.GENERAL_SETTINGS_HASH_NAME, GeneralSmscConstants.GENERAL_SETTINGS_SMPP_HTTP_CONFIG_KEY)).thenReturn(generalSettings.toString());
+        when(redisManager.hgetAll(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME)).thenReturn(Collections.singletonMap("1", ss7Settings.toString()));
 
         settingsLoader.init();
 
@@ -101,7 +101,7 @@ class SettingsLoaderTest {
 
     @Test
     void updateSpecificSs7SettingWhenSs7SettingIsNullThenDoNothing() {
-        when(jedisCluster.hget(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME, "1")).thenReturn(null);
+        when(redisManager.hget(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME, "1")).thenReturn(null);
         settingsLoader.updateSpecificSs7Setting(1);
         verify(ss7SettingsMap, never()).put(1, null);
         assertNull(ss7SettingsMap.get(1));
@@ -117,7 +117,7 @@ class SettingsLoaderTest {
                 .globalTitle("GT100")
                 .build();
 
-        when(jedisCluster.hget(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME, "1")).thenReturn(ss7Settings.toString());
+        when(redisManager.hget(GeneralSmscConstants.SS7_SETTINGS_HASH_NAME, "1")).thenReturn(ss7Settings.toString());
         settingsLoader.updateSpecificSs7Setting(1);
 
         ArgumentCaptor<Integer> networkIdCaptor = ArgumentCaptor.forClass(Integer.class);
@@ -160,7 +160,7 @@ class SettingsLoaderTest {
         String commonSettingsRaw = Converter.valueAsString(commonVariablesList);
 
         if (existDataInRedis) {
-            when(jedisCluster.hget(GeneralSmscConstants.GENERAL_SETTINGS_HASH_NAME, GENERAL_SETTINGS_COMMON_KEY)).thenReturn(commonSettingsRaw);
+            when(redisManager.hget(GeneralSmscConstants.GENERAL_SETTINGS_HASH_NAME, GENERAL_SETTINGS_COMMON_KEY)).thenReturn(commonSettingsRaw);
         }
 
         settingsLoader.loadOrUpdateCommonSettings();
@@ -184,7 +184,7 @@ class SettingsLoaderTest {
         ConcurrentMap<String, String> commonSettingsMapReal = new ConcurrentHashMap<>();
         commonSettingsMapReal.put(USE_DND_FILTERING, "true");
 
-        settingsLoader = new SettingsLoader(jedisCluster, ss7SettingsMap, commonSettingsMapReal);
+        settingsLoader = new SettingsLoader(redisManager, ss7SettingsMap, commonSettingsMapReal);
         boolean isEnabled = settingsLoader.isCommonSettingEnabled(key);
 
         if (USE_DND_FILTERING.equals(key)) {

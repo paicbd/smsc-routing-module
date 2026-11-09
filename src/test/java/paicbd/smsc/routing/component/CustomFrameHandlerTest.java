@@ -17,18 +17,21 @@ import org.junit.jupiter.params.provider.Arguments;
 import java.util.function.Consumer;
 import java.util.stream.Stream;
 
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_ROUTING_RULE;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.verifyNoInteractions;
-import static paicbd.smsc.routing.util.Constants.CONNECT_SS7_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.DELETE_ROUTING_RULE;
-import static paicbd.smsc.routing.util.Constants.DELETE_SERVICE_SMPP_PROVIDER_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.DELETE_SMPP_GATEWAY;
-import static paicbd.smsc.routing.util.Constants.DELETE_SS7_CONFIG;
-import static paicbd.smsc.routing.util.Constants.UPDATE_GS_SMPP_HTTP;
-import static paicbd.smsc.routing.util.Constants.UPDATE_ROUTING_RULE;
-import static paicbd.smsc.routing.util.Constants.UPDATE_SERVICE_SMPP_PROVIDER_ENDPOINT;
-import static paicbd.smsc.routing.util.Constants.UPDATE_SMPP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.CONNECT_HTTP2_GATEWAY_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.CONNECT_SS7_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_HTTP2_GATEWAYS_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_ROUTING_RULE;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_SMPP_SERVICE_PROVIDER;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_SMPP_GATEWAY;
+import static com.paicbd.smsc.utils.WebsocketConstants.DELETE_SS7_CONFIG;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_GENERAL_SETTINGS_SMPP_HTTP;
+import static com.paicbd.smsc.utils.WebsocketConstants.STOP_HTTP2_GATEWAY_ENDPOINT;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_SMPP_SERVICE_PROVIDER;
+import static com.paicbd.smsc.utils.WebsocketConstants.UPDATE_SMPP_GATEWAY;
 
 @ExtendWith(MockitoExtension.class)
 class CustomFrameHandlerTest {
@@ -74,13 +77,13 @@ class CustomFrameHandlerTest {
                         DELETE_ROUTING_RULE, "1",
                         (Consumer<CustomFrameHandlerTest>) test ->
                                 verify(test.routingRulesLoader).deleteRoutingRule("1")),
-                // Test case for UPDATE_GS_SMPP_HTTP
+                // Test case for UPDATE_GENERAL_SETTINGS_SMPP_HTTP
                 Arguments.of(
-                        UPDATE_GS_SMPP_HTTP, "1",
+                        UPDATE_GENERAL_SETTINGS_SMPP_HTTP, "1",
                         (Consumer<CustomFrameHandlerTest>) test ->
                                 verify(test.settingsLoader).loadOrUpdateSmppHttpSettings()),
                 Arguments.of(
-                        UPDATE_GS_SMPP_HTTP, "1",
+                        UPDATE_GENERAL_SETTINGS_SMPP_HTTP, "1",
                         (Consumer<CustomFrameHandlerTest>) test ->
                                 verify(test.settingsLoader).loadOrUpdateCommonSettings()),
                 // Test case for DELETE_SS7_CONFIG
@@ -88,9 +91,9 @@ class CustomFrameHandlerTest {
                         DELETE_SS7_CONFIG, "1",
                         (Consumer<CustomFrameHandlerTest>) test ->
                                 verify(test.settingsLoader).removeFromSs7Map(1)),
-                // Test case for DELETE_SERVICE_SMPP_PROVIDER_ENDPOINT
+                // Test case for DELETE_SMPP_SERVICE_PROVIDER
                 Arguments.of(
-                        DELETE_SERVICE_SMPP_PROVIDER_ENDPOINT, "1",
+                        DELETE_SMPP_SERVICE_PROVIDER, "1",
                         (Consumer<CustomFrameHandlerTest>) test -> {
                             verify(test.serviceProvidersLoader).deleteServiceProvider("1");
                             verify(test.creditHandler).removeCreditUsed("1");
@@ -105,9 +108,9 @@ class CustomFrameHandlerTest {
                         DELETE_SMPP_GATEWAY, "1",
                         (Consumer<CustomFrameHandlerTest>) test ->
                                 verify(test.gatewaysLoader).deleteGateway("1")),
-                // Test case for UPDATE_SERVICE_SMPP_PROVIDER_ENDPOINT
+                // Test case for UPDATE_SMPP_SERVICE_PROVIDER
                 Arguments.of(
-                        UPDATE_SERVICE_SMPP_PROVIDER_ENDPOINT, "1",
+                        UPDATE_SMPP_SERVICE_PROVIDER, "1",
                         (Consumer<CustomFrameHandlerTest>) test ->
                                 verify(test.serviceProvidersLoader).updateServiceProvider("1")),
                 // Test case for CONNECT_SS7_GATEWAY
@@ -115,6 +118,21 @@ class CustomFrameHandlerTest {
                         CONNECT_SS7_GATEWAY, "1",
                         (Consumer<CustomFrameHandlerTest>) test ->
                                 verify(test.settingsLoader).updateSpecificSs7Setting(1)),
+                // Test case for CONNECT_HTTP2_GATEWAY_ENDPOINT
+                Arguments.of(
+                        CONNECT_HTTP2_GATEWAY_ENDPOINT, "1",
+                        (Consumer<CustomFrameHandlerTest>) test ->
+                                verify(test.gatewaysLoader).updateHttp2Gateways("1")),
+                // Test case for STOP_HTTP2_GATEWAY_ENDPOINT
+                Arguments.of(
+                        STOP_HTTP2_GATEWAY_ENDPOINT, "1",
+                        (Consumer<CustomFrameHandlerTest>) test ->
+                                verify(test.gatewaysLoader).updateHttp2Gateways("1")),
+                // Test case for DELETE_HTTP2_GATEWAYS_ENDPOINT
+                Arguments.of(
+                        DELETE_HTTP2_GATEWAYS_ENDPOINT, "1",
+                        (Consumer<CustomFrameHandlerTest>) test ->
+                                verify(test.gatewaysLoader).deleteHttp2Gateways("1")),
                 // Test case for UNKNOWN_DESTINATION
                 Arguments.of(
                         "INVALID_DESTINATION", "1",

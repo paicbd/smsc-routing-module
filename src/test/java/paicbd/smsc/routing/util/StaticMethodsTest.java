@@ -59,6 +59,24 @@ class StaticMethodsTest {
     }
 
     @Test
+    void getMessageTypeForHttp2AndSipOrigins() {
+        MessageEvent messageEvent = new MessageEvent();
+        messageEvent.setOriginProtocol("HTTP2");
+        messageEvent.setDlr(false);
+        assertEquals(UtilsEnum.MessageType.MESSAGE, StaticMethods.getMessageType(messageEvent));
+
+        messageEvent.setDlr(true);
+        assertEquals(UtilsEnum.MessageType.DELIVER, StaticMethods.getMessageType(messageEvent));
+
+        messageEvent.setOriginProtocol("SIP");
+        messageEvent.setDlr(false);
+        assertEquals(UtilsEnum.MessageType.MESSAGE, StaticMethods.getMessageType(messageEvent));
+
+        messageEvent.setDlr(true);
+        assertEquals(UtilsEnum.MessageType.DELIVER, StaticMethods.getMessageType(messageEvent));
+    }
+
+    @Test
     void extractRegexFromMessageWithTwoRegex() {
         String shortMessage = "Your OTP for the Facebook platform is: 909102";
         String newMessage = "__(?:\\S+\\s+){4}(\\S+)__ OTP: __\\b\\d{6}\\b__"; // In the GUI: __(?:\S+\s+){4}(\S+)__ OTP: __\b\d{6}\b__

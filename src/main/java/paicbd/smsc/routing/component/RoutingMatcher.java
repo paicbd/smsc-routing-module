@@ -3,6 +3,10 @@ package paicbd.smsc.routing.component;
 import com.paicbd.smsc.dto.MessageEvent;
 import com.paicbd.smsc.dto.MessageRegister;
 import com.paicbd.smsc.dto.RoutingRule;
+import com.paicbd.smsc.scylla.ScyllaManager;
+import com.paicbd.smsc.utils.GeneralSmscConstants;
+import com.paicbd.smsc.utils.RegEventState;
+import com.paicore.sba.stack.openapi.model.UeSmsContextData;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
@@ -16,7 +20,9 @@ import java.util.Objects;
 import java.util.Optional;
 import java.util.concurrent.ConcurrentMap;
 
+import static com.paicbd.smsc.utils.GeneralSmscConstants.HTTP2_PROTOCOL;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.HTTP_PROTOCOL;
+import static com.paicbd.smsc.utils.GeneralSmscConstants.SIP_PROTOCOL;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.SMPP_PROTOCOL;
 
 @Slf4j
@@ -24,6 +30,7 @@ import static com.paicbd.smsc.utils.GeneralSmscConstants.SMPP_PROTOCOL;
 @RequiredArgsConstructor
 public class RoutingMatcher {
     private final ConcurrentMap<Integer, List<RoutingRule>> routingRules;
+    private final ScyllaManager scyllaManager;
 
     public RoutingRule getRouting(MessageEvent messageEvent) {
         if (Objects.isNull(this.routingRules.get(messageEvent.getOriginNetworkId()))) {
@@ -158,30 +165,49 @@ public class RoutingMatcher {
         return null;
     }
 
-    public RoutingRule.Destination validateAndGetNextNonSipDestination(RoutingRule.Destination currentDestination, List<RoutingRule.Destination> destinations, MessageEvent event, MessageRegister registerData) {
+    public RoutingRule.Destination validateProtocolWithRegisterData(RoutingRule.Destination currentDestination, List<RoutingRule.Destination> destinations, MessageEvent messageEvent) {
+        if (GeneralSmscConstants.SIP_PROTOCOL.equals(currentDestination.getProtocol()) && !messageEvent.isSipMessageSupported()) {
+            MessageRegister registerData = scyllaManager.getSipRegistrationByMsisdn(messageEvent.getDestinationAddr());
+            if (Objects.nonNull(registerData) && !RegEventState.ACTIVE.equals(registerData.getRegEventState())) {
+                registerData = null;
+            }
+            return this.validateAndGetNextNonSipDestination(currentDestination, destinations, messageEvent, registerData);
+        } else if (GeneralSmscConstants.HTTP2_PROTOCOL.equals(currentDestination.getProtocol()) && !messageEvent.isHttp2MessageSupported()) {
+            UeSmsContextData registerData = scyllaManager.getActiveSmsfUeSmsContextByGpsi(messageEvent.getDestinationAddr());
+            return this.validateAndGetNextNonHttp2Destination(currentDestination, destinations, messageEvent, registerData);
+        }
+
+        return currentDestination;
+    }
+
+    private RoutingRule.Destination validateAndGetNextNonSipDestination(RoutingRule.Destination currentDestination, List<RoutingRule.Destination> destinations, MessageEvent event, MessageRegister registerData) {
         boolean sipMessageSupported = Objects.nonNull(registerData);
         event.setSipMessageSupported(sipMessageSupported);
 
         if (!sipMessageSupported) {
             log.warn("Destination address {} not supported SIP message, looking for another destination route", event.getDestinationAddr());
-            List<RoutingRule.Destination> orderDestinations = destinations.stream()
-                    .sorted(Comparator.comparingInt(RoutingRule.Destination::getPriority)).toList();
-            for (RoutingRule.Destination destination : orderDestinations) {
-                boolean validDestinationRoute = !"SIP".equalsIgnoreCase(destination.getProtocol()) && destination.getNetworkId() != event.getDestNetworkId()
-                        && !destNetworkContained(event.getRetryDestNetworkId(), destination.getNetworkId());
-                if (validDestinationRoute) {
-                    return destination;
-                } else {
-                    setRetryDestNetworkId(event, destination.getNetworkId());
-                }
-            }
-
-            return null;
+            setRetryDestNetworkId(event, currentDestination.getNetworkId());
+            return findNextDestination(destinations, event, SIP_PROTOCOL);
         } else if (isGatewayOriginatedFromSmppOrHttp(event)) {
             event.setRegisteredDelivery(0);
         }
 
-        event.setDestinationUri(registerData.getAor());
+        event.setDestination(registerData.getAor());
+        return currentDestination;
+    }
+
+    private RoutingRule.Destination validateAndGetNextNonHttp2Destination(RoutingRule.Destination currentDestination, List<RoutingRule.Destination> destinations, MessageEvent event, UeSmsContextData registerData) {
+        boolean http2MessageSupported = Objects.nonNull(registerData);
+
+        if (!http2MessageSupported) {
+            log.warn("Destination address {} not supported HTTP2 message, looking for another destination route", event.getDestinationAddr());
+            setRetryDestNetworkId(event, currentDestination.getNetworkId());
+            return findNextDestination(destinations, event, HTTP2_PROTOCOL);
+        } else if (isGatewayOriginatedFromSmppOrHttp(event)) {
+            event.setRegisteredDelivery(0);
+        }
+
+        event.setDestination(registerData.getSupi());
         return currentDestination;
     }
 
@@ -201,5 +227,20 @@ public class RoutingMatcher {
         } else {
             messageEvent.setRetryDestNetworkId(existingRetryDestNetworkId + "," + destinationNetworkId);
         }
+    }
+
+    private RoutingRule.Destination findNextDestination(List<RoutingRule.Destination> destinations, MessageEvent event, String protocolValidated) {
+        List<RoutingRule.Destination> orderDestinations = destinations.stream()
+                .sorted(Comparator.comparingInt(RoutingRule.Destination::getPriority)).toList();
+        for (RoutingRule.Destination destination : orderDestinations) {
+            boolean validDestinationRoute = !protocolValidated.equalsIgnoreCase(destination.getProtocol()) && !destNetworkContained(event.getRetryDestNetworkId(), destination.getNetworkId());
+            if (validDestinationRoute) {
+                return this.validateProtocolWithRegisterData(destination, destinations, event);
+            } else {
+                setRetryDestNetworkId(event, destination.getNetworkId());
+            }
+        }
+
+        return null;
     }
 }

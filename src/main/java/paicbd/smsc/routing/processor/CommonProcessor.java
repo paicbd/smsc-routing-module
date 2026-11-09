@@ -1,10 +1,13 @@
 package paicbd.smsc.routing.processor;
 
 import com.paicbd.smsc.cdr.CdrProcessor;
+import com.paicbd.smsc.dto.ErrorCodeMapping;
 import com.paicbd.smsc.dto.Gateway;
 import com.paicbd.smsc.dto.GeneralSettings;
+import com.paicbd.smsc.dto.Http2Gateway;
 import com.paicbd.smsc.dto.MessageEvent;
 import com.paicbd.smsc.dto.MessageRegister;
+import com.paicbd.smsc.dto.RetryProfileData;
 import com.paicbd.smsc.dto.RoutingRule;
 import com.paicbd.smsc.dto.SipGateways;
 import com.paicbd.smsc.dto.ServiceProvider;
@@ -14,6 +17,7 @@ import com.paicbd.smsc.dto.diameter.DiameterConfig;
 import com.paicbd.smsc.kafka.KafkaTopicsConstants;
 import com.paicbd.smsc.kafka.KafkaUtils;
 import com.paicbd.smsc.scylla.ScyllaManager;
+import com.paicbd.smsc.utils.ChargingType;
 import com.paicbd.smsc.utils.ChargingUtils;
 import com.paicbd.smsc.utils.Converter;
 import com.paicbd.smsc.utils.DndType;
@@ -21,7 +25,6 @@ import com.paicbd.smsc.utils.EncodingUtils;
 import com.paicbd.smsc.utils.ErrorCodes;
 import com.paicbd.smsc.utils.GeneralSmscConstants;
 import com.paicbd.smsc.utils.Generated;
-import com.paicbd.smsc.utils.RegEventState;
 import com.paicbd.smsc.utils.RequestDelivery;
 import com.paicbd.smsc.utils.SmppUtils;
 import com.paicbd.smsc.utils.UtilsEnum;
@@ -48,18 +51,21 @@ import paicbd.smsc.routing.util.StaticMethods;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Date;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentMap;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.Collectors;
 
 import static com.paicbd.smsc.scylla.ScyllaTablesConstants.HTTP_SUBMIT_SM_RESULT_TABLE;
 import static com.paicbd.smsc.scylla.ScyllaTablesConstants.SIP_SUBMIT_SM_RESULT_TABLE;
+import static com.paicbd.smsc.scylla.ScyllaTablesConstants.SMSF_SUBMIT_SM_RESULT_TABLE;
 import static com.paicbd.smsc.scylla.ScyllaTablesConstants.SMPP_SUBMIT_SM_RESULT_TABLE;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.AUTO_MAP_VERSION;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.HAS_ACTION_ADVANCED_RULES;
@@ -71,6 +77,7 @@ import static com.paicbd.smsc.utils.GeneralSmscConstants.SCCP_DESTINATION_ADDRES
 import static com.paicbd.smsc.utils.GeneralSmscConstants.SIP_PROTOCOL;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.SMSC_GENERATED_DLR;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.USE_DND_FILTERING;
+import static paicbd.smsc.routing.util.StaticMethods.isHexadecimalMessage;
 
 @Slf4j
 @Component
@@ -81,6 +88,9 @@ public class CommonProcessor {
     private static final int FAILURE_STATUS = 1;
     private static final int DEFAULT_MODE_ESM_CLASS = 3;
     private static final int DEFAULT_MODE_WITH_UDH_ESM_CLASS = 64;
+    private static final String RETRY_PROFILE_REROUTE_NETWORK_ID = "_retry_profile_reroute_network_id";
+    private static final int ASCII_TABLE_SIZE = 128;
+    private static final ConcurrentMap<Integer, int[]> ASCII_WIDTHS_BY_ENCODING = new ConcurrentHashMap<>();
 
     private final CdrProcessor cdrProcessor = new CdrProcessor();
 
@@ -95,6 +105,7 @@ public class CommonProcessor {
     private final ConcurrentMap<Integer, DiameterConfig> diameterGatewayMap;
     private final AppProperties appProperties;
     private final ConcurrentMap<Integer, SipGateways> sipGatewaysMap;
+    private final ConcurrentMap<Integer, Http2Gateway> http2GatewayMap;
 
     public void setUpInitialSettings(MessageEvent event) {
         GeneralSettings smppHttpSettings = this.settingsLoader.getSmppHttpSettings();
@@ -136,12 +147,17 @@ public class CommonProcessor {
         }
 
         messageEvent.setDiameterCharging(routing.isDiameterCharging());
+        messageEvent.setChargingType(routing.getChargingType());
+        messageEvent.setDestinationCharging(routing.isDestinationCharging());
+        messageEvent.setPlmnLookupEnabled(routing.isPlmnLookupEnabled());
+        messageEvent.setSriForCharging(routing.isSriForCharging());
     }
 
     private void applyRegisterDelivery(MessageEvent messageEvent, RoutingRule.Destination destination) {
         if ("GW".equalsIgnoreCase(destination.getNetworkType()) && !(GeneralSmscConstants.SS7_PROTOCOL.equalsIgnoreCase(destination.getProtocol()) ||
                 GeneralSmscConstants.DIAMETER_PROTOCOL.equalsIgnoreCase(destination.getProtocol()) ||
-                GeneralSmscConstants.SIP_PROTOCOL.equalsIgnoreCase(destination.getProtocol()))) {
+                GeneralSmscConstants.SIP_PROTOCOL.equalsIgnoreCase(destination.getProtocol()) ||
+                GeneralSmscConstants.HTTP2_PROTOCOL.equalsIgnoreCase(destination.getProtocol()))) {
             var gateway = this.gateways.get(destination.getNetworkId());
             var requestDlr = RequestDelivery.fromInt(gateway.getRequestDLR());
             if (requestDlr != RequestDelivery.TRANSPARENT) {
@@ -170,25 +186,12 @@ public class CommonProcessor {
 
     private void prepareMessageBytes(MessageEvent messageEvent) {
         byte[] bytes;
-        boolean isHexadecimal = EncodingUtils.isHexadecimal(messageEvent.getShortMessage().trim());
+        boolean isHexadecimal = isHexadecimalMessage(messageEvent);
         int encodingType = SmppUtils.determineEncodingType(messageEvent.getDataCoding(), settingsLoader.getSmppHttpSettings());
-        if (EncodingUtils.GSM7_DATA_CODINGS.contains(messageEvent.getDataCoding())) {
-            if (isHexadecimal) {
-                String sm = EncodingUtils.decodeMessage(messageEvent.getMessageBytes(), encodingType);
-                bytes = EncodingUtils.encodeMessage(sm, encodingType);
-            } else {
-                bytes = EncodingUtils.encodeMessage(messageEvent.getShortMessage(), EncodingUtils.GSM7);
-            }
-        } else if (EncodingUtils.UCS2_DATA_CODINGS.contains(messageEvent.getDataCoding())) {
-            if (isHexadecimal) {
-                String sm = EncodingUtils.decodeMessage(messageEvent.getMessageBytes(), encodingType);
-                bytes = EncodingUtils.encodeMessage(sm, encodingType);
-            } else {
-                bytes = EncodingUtils.encodeMessage(messageEvent.getShortMessage(), EncodingUtils.UCS2);
-            }
-        } else {
-            bytes = messageEvent.getShortMessage().getBytes(StandardCharsets.ISO_8859_1);
-            messageEvent.setShortMessage(EncodingUtils.bytesToHex(bytes));
+        if (isHexadecimal){
+            bytes = EncodingUtils.hexToBytes(messageEvent.getShortMessage());
+        }else {
+            bytes = EncodingUtils.encodeMessage(messageEvent.getShortMessage(), encodingType);
         }
         messageEvent.setMessageBytes(bytes);
     }
@@ -316,8 +319,16 @@ public class CommonProcessor {
     }
 
     public MessagePart getPartsOfMessage(MessageEvent messageEvent) {
-        final String shortMessage = messageEvent.getShortMessage().trim();
-        final boolean isHex = EncodingUtils.isHexadecimal(shortMessage);
+        return getPartsOfMessage(messageEvent, null);
+    }
+
+    private MessagePart getPartsOfMessage(MessageEvent messageEvent, Integer suppliedEncodedMessageLength) {
+        final String shortMessage = messageEvent.getShortMessage();
+        final boolean isHex = isHexadecimalMessage(messageEvent);
+        final int dataCoding = Optional.ofNullable(messageEvent.getDataCoding()).orElse(0);
+        final int encodedMessageLength = suppliedEncodedMessageLength != null
+                ? suppliedEncodedMessageLength
+                : estimateEncodedMessageLength(messageEvent, shortMessage, dataCoding, isHex);
         final String protocol = messageEvent.getDestProtocol();
         boolean shouldSplit;
         boolean splitByUdh = true;
@@ -344,27 +355,32 @@ public class CommonProcessor {
                 Assert.notNull(sipGateways, "No SIP gateways found for network id " + messageEvent.getDestNetworkId());
                 shouldSplit = sipGateways.isSplitMessage();
             }
+            case GeneralSmscConstants.HTTP2_PROTOCOL -> {
+                Http2Gateway http2Gateway = this.http2GatewayMap.get(messageEvent.getDestNetworkId());
+                Assert.notNull(http2Gateway, "No HTTP2 gateway found for network id " + messageEvent.getDestNetworkId());
+                shouldSplit = http2Gateway.isSplitMessage();
+            }
             default -> throw new IllegalStateException("Unexpected value: " + protocol);
         }
-        return this.getMessagePartsByMapSpecification(messageEvent, shortMessage, isHex, shouldSplit, splitByUdh);
+        return this.getMessagePartsByMapSpecification(messageEvent, encodedMessageLength, shouldSplit, splitByUdh);
     }
 
-
     private MessagePart getMessagePartsByMapSpecification(
-            MessageEvent event, String shortMessage, boolean isHex, boolean shouldSplit, boolean splitByUdh) {
-        int messageLength = isHex ? (shortMessage.length() / 2) : shortMessage.length();
+            MessageEvent event, int encodedMessageLength, boolean shouldSplit, boolean splitByUdh) {
         boolean use16Bit = !MSG_REFERENCE_TYPE_8BIT.equalsIgnoreCase(appProperties.getSplitMsgReferenceType());
         int concatUdhLength = use16Bit
                 ? EncodingUtils.CONCATENATION_UDH_16BIT_LENGTH
                 : EncodingUtils.CONCATENATION_UDH_8BIT_LENGTH;
-        int maxLengthPerPart = StaticMethods.obtainSs7SmsLengthByDataCoding(event, shouldSplit, concatUdhLength);
-        int parts = calculateParts(messageLength, maxLengthPerPart);
+        int maxLengthPerPart = StaticMethods.obtainSs7SmsLengthByDataCoding(
+                event.getDataCoding(), encodedMessageLength, event.getUdhLength(), shouldSplit, concatUdhLength);
+        int parts = calculateParts(encodedMessageLength, maxLengthPerPart);
 
         return new MessagePart(
                 shouldSplit ? parts : 1,
-                shouldSplit ? maxLengthPerPart : messageLength,
+                shouldSplit ? maxLengthPerPart : encodedMessageLength,
                 event.getDataCoding(),
-                splitByUdh
+                splitByUdh,
+                shouldSplit
         );
     }
 
@@ -417,6 +433,10 @@ public class CommonProcessor {
                 String topic = KafkaUtils.getDeliveryDestinationTopic(dlr);
                 this.kafkaTemplate.send(topic, dlr.toString());
             }
+            case GeneralSmscConstants.HTTP2_PROTOCOL -> {
+                String topic = KafkaUtils.getMessageDestinationTopic(dlr);
+                this.kafkaTemplate.send(topic, dlr.toString());
+            }
             default -> {
                 DiameterConfig diameterConfig = this.diameterGatewayMap.get(dlr.getDestNetworkId());
                 if (Objects.isNull(diameterConfig)) {
@@ -436,7 +456,7 @@ public class CommonProcessor {
             int encodingType = SmppUtils.determineEncodingType(messageEvent.getDataCoding(), settingsLoader.getSmppHttpSettings());
             try {
                 DeliveryReceipt deliveryReceipt;
-                if (EncodingUtils.isHexadecimal(messageEvent.getDelReceipt())) {
+                if (isHexadecimalMessage(messageEvent)) {
                     byte[] encodedDeliveryReceipt = EncodingUtils.hexToBytes(messageEvent.getDelReceipt());
                     String deliveryReceiptString = EncodingUtils.decodeMessage(encodedDeliveryReceipt, encodingType);
                     deliveryReceipt = new DeliveryReceipt(deliveryReceiptString);
@@ -513,20 +533,38 @@ public class CommonProcessor {
     }
 
     public void processCandidatesForLongMessages(MessageEvent messageEvent) {
-        Integer dataCoding = Optional.ofNullable(messageEvent.getDataCoding()).orElse(0);
+        if (messageEvent.getMessageParts() != null && !messageEvent.getMessageParts().isEmpty()) {
+            return;
+        }
+
+        int dataCoding = Optional.ofNullable(messageEvent.getDataCoding()).orElse(0);
         int encoding = SmppUtils.determineEncodingType(dataCoding, settingsLoader.getSmppHttpSettings());
-        MessagePart partMessage = getPartsOfMessage(messageEvent);
-        int parts = partMessage.parts();
+        boolean isHex = isHexadecimalMessage(messageEvent);
+        String currentMessage = messageEvent.getShortMessage();
+        byte[] messageBytes = getOrEncodeMessageBytes(messageEvent, currentMessage, encoding, isHex);
+        MessagePart partMessage = getPartsOfMessage(messageEvent,
+                getMessageLengthForSplit(messageBytes, dataCoding, isHex));
 
-        boolean isHex = EncodingUtils.isHexadecimal(messageEvent.getShortMessage().trim());
-        String currentMessage = isHex ? messageEvent.getShortMessage().trim() : messageEvent.getShortMessage();
+        if (!partMessage.splitEnabled()) {
+            messageEvent.setShortMessage(currentMessage);
+            if (isHex) {
+                messageEvent.setMessageBytes(EncodingUtils.hexToBytes(currentMessage));
+            }
+            return;
+        }
 
-        int length = partMessage.messageLength();
-        int realLength = isHex ? length * 2 : length;
+        if (getMessageLengthForSplit(messageBytes, dataCoding, isHex) <= partMessage.messageLength()) {
+            messageEvent.setShortMessage(currentMessage);
+            messageEvent.setMessageBytes(messageBytes);
+            return;
+        }
+
+        List<String> messageParts = splitMessageByEncodedLength(currentMessage, encoding,
+                partMessage.messageLength(), isHex, dataCoding);
+        int parts = messageParts.size();
 
         if (parts <= 1) {
-            int minLength = Math.min(messageEvent.getShortMessage().length(), realLength);
-            String oneMessagePart = currentMessage.substring(0, minLength);
+            String oneMessagePart = messageParts.getFirst();
             messageEvent.setShortMessage(oneMessagePart);
             byte[] partBytes = isHex ? EncodingUtils.hexToBytes(oneMessagePart) : messageEvent.getMessageBytes();
             messageEvent.setMessageBytes(partBytes);
@@ -543,14 +581,7 @@ public class CommonProcessor {
             ESMClass esm = new ESMClass(MessageMode.DEFAULT, MessageType.DEFAULT,
                     partMessage.isUdh() ? GSMSpecificFeature.UDHI : GSMSpecificFeature.DEFAULT);
 
-            int startMessagePart = i * realLength;
-            int endMessagePart = Math.min((i + 1) * realLength, currentMessage.length());
-
-            if (isHex && (endMessagePart - startMessagePart) % 2 != 0) {
-                endMessagePart = Math.max(startMessagePart, endMessagePart - 1);
-            }
-
-            String messagePart = currentMessage.substring(startMessagePart, endMessagePart);
+            String messagePart = messageParts.get(i);
             byte[] partBytes = isHex ? EncodingUtils.hexToBytes(messagePart) :
                     EncodingUtils.encodeMessage(messagePart, encoding);
 
@@ -568,7 +599,117 @@ public class CommonProcessor {
             messagePartList.add(messagePartEvent);
         }
         messageEvent.setMessageParts(messagePartList);
-        log.debug("Message {} has {} parts and length {}", messageEvent.getMessageId(), parts, length);
+        log.debug("Message {} has {} parts and maximum encoded length {}", messageEvent.getMessageId(), parts,
+                partMessage.messageLength());
+    }
+
+    private int estimateEncodedMessageLength(MessageEvent messageEvent, String message, int dataCoding, boolean isHex) {
+        byte[] messageBytes = messageEvent.getMessageBytes();
+        if (messageBytes != null && messageBytes.length > 0) {
+            return getMessageLengthForSplit(messageBytes, dataCoding, isHex);
+        }
+        if (isHex) {
+            return EncodingUtils.hexToBytes(message).length;
+        }
+        if (EncodingUtils.GSM7_DATA_CODINGS.contains(dataCoding)) {
+            return EncodingUtils.encodeMessage(message, EncodingUtils.GSM7).length;
+        }
+        return message.length();
+    }
+
+    private byte[] getOrEncodeMessageBytes(MessageEvent messageEvent, String message, int encoding, boolean isHex) {
+        byte[] messageBytes = messageEvent.getMessageBytes();
+        if (messageBytes != null && messageBytes.length > 0) {
+            return messageBytes;
+        }
+        return isHex ? EncodingUtils.hexToBytes(message) : EncodingUtils.encodeMessage(message, encoding);
+    }
+
+    private int getMessageLengthForSplit(byte[] messageBytes, int dataCoding, boolean isHex) {
+        if (isHex || !EncodingUtils.UCS2_DATA_CODINGS.contains(dataCoding)) {
+            return messageBytes.length;
+        }
+        return Math.ceilDiv(messageBytes.length, 2);
+    }
+
+    private List<String> splitMessageByEncodedLength(
+            String message, int encoding, int maxLength, boolean isHex, int dataCoding) {
+        Assert.isTrue(maxLength > 0, "Maximum message part length must be greater than zero");
+        if (isHex) {
+            return splitHexMessage(message, maxLength);
+        }
+
+        if (EncodingUtils.UCS2_DATA_CODINGS.contains(dataCoding)) {
+            return splitUcs2Message(message, maxLength);
+        }
+
+        int[] asciiWidths = getAsciiWidths(encoding);
+        List<String> parts = new ArrayList<>();
+        int partStart = 0;
+        int currentLength = 0;
+        int offset = 0;
+
+        while (offset < message.length()) {
+            int codePoint = message.codePointAt(offset);
+            int charCount = Character.charCount(codePoint);
+            int characterLength = codePoint < ASCII_TABLE_SIZE
+                    ? asciiWidths[codePoint]
+                    : EncodingUtils.encodeMessage(message.substring(offset, offset + charCount), encoding).length;
+            Assert.isTrue(characterLength <= maxLength,
+                    "A single character exceeds the maximum message part length");
+
+            if (offset > partStart && currentLength + characterLength > maxLength) {
+                parts.add(message.substring(partStart, offset));
+                partStart = offset;
+                currentLength = 0;
+            }
+
+            currentLength += characterLength;
+            offset += charCount;
+        }
+
+        parts.add(message.substring(partStart));
+        return parts;
+    }
+
+    private int[] getAsciiWidths(int encoding) {
+        return ASCII_WIDTHS_BY_ENCODING.computeIfAbsent(encoding, currentEncoding -> {
+            int[] widths = new int[ASCII_TABLE_SIZE];
+            for (int character = 0; character < ASCII_TABLE_SIZE; character++) {
+                widths[character] = EncodingUtils.encodeMessage(String.valueOf((char) character), currentEncoding).length;
+            }
+            return widths;
+        });
+    }
+
+    private List<String> splitUcs2Message(String message, int maxLength) {
+        List<String> parts = new ArrayList<>();
+        int partStart = 0;
+        int currentLength = 0;
+        int offset = 0;
+
+        while (offset < message.length()) {
+            int charCount = Character.charCount(message.codePointAt(offset));
+            if (offset > partStart && currentLength + charCount > maxLength) {
+                parts.add(message.substring(partStart, offset));
+                partStart = offset;
+                currentLength = 0;
+            }
+            currentLength += charCount;
+            offset += charCount;
+        }
+
+        parts.add(message.substring(partStart));
+        return parts;
+    }
+
+    private List<String> splitHexMessage(String message, int maxLength) {
+        int maxHexLength = maxLength * 2;
+        List<String> parts = new ArrayList<>();
+        for (int offset = 0; offset < message.length(); offset += maxHexLength) {
+            parts.add(message.substring(offset, Math.min(offset + maxHexLength, message.length())));
+        }
+        return parts.isEmpty() ? List.of("") : parts;
     }
 
     public void processMessagePayloadTlvIfApply(MessageEvent messageEvent) {
@@ -628,8 +769,12 @@ public class CommonProcessor {
             int parts,
             int messageLength,
             int encoding,
-            boolean isUdh
+            boolean isUdh,
+            boolean splitEnabled
     ) {
+        public MessagePart(int parts, int messageLength, int encoding, boolean isUdh) {
+            this(parts, messageLength, encoding, isUdh, true);
+        }
     }
 
     public void publishInKafkaTopic(MessageEvent messageEvent) {
@@ -648,18 +793,31 @@ public class CommonProcessor {
 
     }
 
+    private void sendDndDeliveryReceipt(MessageEvent messageEvent) {
+        if (!Objects.equals(messageEvent.getRegisteredDelivery(), RequestDelivery.REQUEST_DLR.getValue())) {
+            return;
+        }
+        ErrorCodeMapping dndError = new ErrorCodeMapping();
+        dndError.setDeliveryStatus(DeliveryReceiptState.UNDELIV.name());
+        dndError.setDeliveryErrorCode(messageEvent.getErrorCode());
+        MessageEvent deliveryReceipt = messageEvent.createDeliveryReceiptMessage(dndError, null);
+        this.kafkaTemplate.send(KafkaTopicsConstants.PRE_DELIVER_TOPIC, deliveryReceipt.toString());
+    }
+
     private void sendFailedCdr(MessageEvent event) {
         cdrProcessor.publishCdr(event, UtilsEnum.Module.ROUTING, StaticMethods.getMessageType(event),
                 UtilsEnum.CdrStatus.FAILED, kafkaTemplate);
     }
 
-    // TODO Pending to Implement
+    // Accounts internal credit only for service-provider-originated messages.
     public Runnable incrementCreditUsedByOriginNetworkId(List<MessageEvent> messageList) {
         return () -> {
             Map<Integer, Integer> creditUsedByOriginNetworkId = messageList.stream()
                     .filter(event -> "SP".equalsIgnoreCase(event.getOriginNetworkType()))
                     .collect(Collectors.groupingBy(MessageEvent::getOriginNetworkId,
-                            Collectors.summingInt(event -> event.getMessageParts() == null ? 1 : event.getMessageParts().size())));
+                            Collectors.summingInt(event -> event.getMessageParts() == null || event.getMessageParts().isEmpty()
+                                    ? 1
+                                    : event.getMessageParts().size())));
 
             creditUsedByOriginNetworkId.forEach((k, v) ->
                     log.debug("Incrementing credit used for origin network id: {} by: {}", k, v));
@@ -736,20 +894,25 @@ public class CommonProcessor {
         if ("GW".equalsIgnoreCase(networkType)) {
             return switch (Optional.ofNullable(protocol).orElse("").toUpperCase()) {
                 case GeneralSmscConstants.SMPP_PROTOCOL, GeneralSmscConstants.HTTP_PROTOCOL ->
-                    Optional.ofNullable(gateways.get(networkId))
-                            .map(Gateway::getName)
-                            .orElse("");
+                        Optional.ofNullable(gateways.get(networkId))
+                                .map(Gateway::getName)
+                                .orElse("");
                 case GeneralSmscConstants.DIAMETER_PROTOCOL ->
-                    Optional.ofNullable(diameterGatewayMap.get(networkId))
-                            .map(DiameterConfig::getName)
-                            .orElse("");
+                        Optional.ofNullable(diameterGatewayMap.get(networkId))
+                                .map(DiameterConfig::getName)
+                                .orElse("");
                 case GeneralSmscConstants.SS7_PROTOCOL ->
-                    Optional.ofNullable(settingsLoader.getSs7Settings(networkId))
-                            .map(Ss7Settings::getName)
-                            .orElse("");
+                        Optional.ofNullable(settingsLoader.getSs7Settings(networkId))
+                                .map(Ss7Settings::getName)
+                                .orElse("");
                 case GeneralSmscConstants.SIP_PROTOCOL ->
                         Optional.ofNullable(sipGatewaysMap.get(networkId))
                                 .map(SipGateways::getName)
+                                .orElse("");
+
+                case GeneralSmscConstants.HTTP2_PROTOCOL ->
+                        Optional.ofNullable(http2GatewayMap.get(networkId))
+                                .map(Http2Gateway::getName)
                                 .orElse("");
                 default -> {
                     log.warn("Unknown protocol {} for GW network lookup ID {}", protocol, networkId);
@@ -774,16 +937,25 @@ public class CommonProcessor {
         if (settingsLoader.isCommonSettingEnabled(USE_DND_FILTERING) && isBlockedByDnd(messageEvent)) {
             log.warn("Message blocked by DND filtering for destination: {}", messageEvent.getDestinationAddr());
             this.sendFailedCdr(messageEvent);
+            this.sendDndDeliveryReceipt(messageEvent);
             return;
         }
         RoutingRule routing;
         RoutingRule.Destination destination;
+        boolean retryProfileReroute = hasRetryProfileReroute(messageEvent);
         if (!messageEvent.isRetry()) {
             routing = this.routingMatcher.getRouting(messageEvent);
             destination = this.routingMatcher.getDestinationByRouting(routing);
         } else {
             routing = this.routingMatcher.getRoutingForAlternative(messageEvent);
-            destination = this.routingMatcher.getDestinationForAlternative(routing, messageEvent);
+            destination = retryProfileReroute ? resolveRetryProfileRerouteDestination(messageEvent) : this.routingMatcher.getDestinationForAlternative(routing, messageEvent);
+        }
+
+        if (retryProfileReroute) {
+            if (destination != null) {
+                log.info("Retry Profile reroute resolved - MessageId: {} - NetworkId: {} - Protocol: {}", messageEvent.getMessageId(), destination.getNetworkId(), destination.getProtocol());
+            }
+            clearRetryProfileReroute(messageEvent);
         }
 
         if (Objects.isNull(routing)) {
@@ -800,21 +972,96 @@ public class CommonProcessor {
             return;
         }
 
-        if (GeneralSmscConstants.SIP_PROTOCOL.equals(destination.getProtocol()) && !messageEvent.isSipMessageSupported()) {
-            MessageRegister registerData = this.scyllaManager.getSipRegistrationByMsisdn(messageEvent.getDestinationAddr());
-            if (Objects.nonNull(registerData) && !RegEventState.ACTIVE.equals(registerData.getRegEventState())) {
-                registerData = null;
-            }
-            destination = this.routingMatcher.validateAndGetNextNonSipDestination(destination, routing.getDestination(), messageEvent, registerData);
-            if (Objects.isNull(destination)) {
-                log.warn("Not destination routing found for message when origin network id is {} and destination address {}", messageEvent.getOriginNetworkId(), messageEvent.getDestinationAddr());
-                messageEvent.setErrorCode(ErrorCodes.NOT_DESTINATION_ADDR_REGISTERED);
-                this.sendFailedCdr(messageEvent);
-                return;
-            }
+        // SIP and HTTP2 protocol
+        destination = this.routingMatcher.validateProtocolWithRegisterData(destination, routing.getDestination(), messageEvent);
+        if (Objects.isNull(destination)) {
+            log.warn("Not destination routing found for message when origin network id is {} and destination address {}", messageEvent.getOriginNetworkId(), messageEvent.getDestinationAddr());
+            messageEvent.setErrorCode(ErrorCodes.NOT_DESTINATION_ADDR_REGISTERED);
+            this.sendFailedCdr(messageEvent);
+            return;
         }
 
         this.processRoutingAction(routing, destination, messageEvent);
+    }
+
+    private boolean hasRetryProfileReroute(MessageEvent messageEvent) {
+        RetryProfileData retryProfileData = messageEvent.getRetryProfileData();
+        if (retryProfileData != null) {
+            return retryProfileData.getRerouteNetworkId() != null;
+        }
+        return messageEvent.getCustomParams() != null && messageEvent.getCustomParams().containsKey(RETRY_PROFILE_REROUTE_NETWORK_ID);
+    }
+
+    private RoutingRule.Destination resolveRetryProfileRerouteDestination(MessageEvent messageEvent) {
+        Integer networkId = getRetryProfileRerouteNetworkId(messageEvent);
+        if (networkId == null) {
+            log.warn("Invalid Retry Profile reroute network id for message {}", messageEvent.getMessageId());
+            return null;
+        }
+
+        Gateway gateway = gateways.get(networkId);
+        if (gateway != null && (GeneralSmscConstants.SMPP_PROTOCOL.equalsIgnoreCase(gateway.getProtocol()) || GeneralSmscConstants.HTTP_PROTOCOL.equalsIgnoreCase(gateway.getProtocol()))) {
+            return new RoutingRule.Destination(1, networkId, gateway.getProtocol(), "GW");
+        }
+
+        if (settingsLoader.getSs7Settings(networkId) != null) {
+            return new RoutingRule.Destination(1, networkId, GeneralSmscConstants.SS7_PROTOCOL, "GW");
+        }
+
+        if (diameterGatewayMap.get(networkId) != null) {
+            return new RoutingRule.Destination(1, networkId, GeneralSmscConstants.DIAMETER_PROTOCOL, "GW");
+        }
+
+        if (sipGatewaysMap.get(networkId) != null) {
+            return new RoutingRule.Destination(1, networkId, GeneralSmscConstants.SIP_PROTOCOL, "GW");
+        }
+
+        log.warn("Retry Profile reroute target network {} was not found for message {}", networkId, messageEvent.getMessageId());
+        return null;
+    }
+
+    private Integer getRetryProfileRerouteNetworkId(MessageEvent messageEvent) {
+        RetryProfileData retryProfileData = messageEvent.getRetryProfileData();
+        if (retryProfileData != null) {
+            Integer networkId = retryProfileData.getRerouteNetworkId();
+            return networkId != null && networkId > 0 ? networkId : null;
+        }
+
+        if (messageEvent.getCustomParams() == null) {
+            return null;
+        }
+
+        Object value = messageEvent.getCustomParams().get(RETRY_PROFILE_REROUTE_NETWORK_ID);
+        if (value instanceof Number number) {
+            long networkId = number.longValue();
+            return networkId > 0 && networkId <= Integer.MAX_VALUE ? (int) networkId : null;
+        }
+
+        if (value instanceof String text && !text.isBlank()) {
+            try {
+                int networkId = Integer.parseInt(text.trim());
+                return networkId > 0 ? networkId : null;
+            } catch (NumberFormatException e) {
+                return null;
+            }
+        }
+
+        return null;
+    }
+
+    private void clearRetryProfileReroute(MessageEvent messageEvent) {
+        RetryProfileData retryProfileData = messageEvent.getRetryProfileData();
+        if (retryProfileData != null) {
+            retryProfileData.setRerouteNetworkId(null);
+            messageEvent.setRetryProfileData(retryProfileData);
+        }
+
+        if (messageEvent.getCustomParams() == null) {
+            return;
+        }
+        Map<String, Object> customParams = new HashMap<>(messageEvent.getCustomParams());
+        customParams.remove(RETRY_PROFILE_REROUTE_NETWORK_ID);
+        messageEvent.setCustomParams(customParams);
     }
 
     private void processRoutingAction(RoutingRule routing, RoutingRule.Destination destination, MessageEvent messageEvent) {
@@ -827,6 +1074,7 @@ public class CommonProcessor {
         messageEvent.setDestProtocol(destination.getProtocol());
         messageEvent.setDestNetworkType(destination.getNetworkType());
         messageEvent.setDlr("SP".equalsIgnoreCase(destination.getNetworkType()));
+        messageEvent.setRetryAllParts(routing.isRetryAllParts());
 
         // Set network names for CDR
         this.setNetworkNames(messageEvent);
@@ -862,15 +1110,107 @@ public class CommonProcessor {
         this.processMessagePayloadTlvIfApply(messageEvent);
         if (messageEvent.applyForLongMessage()) {
             this.processCandidatesForLongMessages(messageEvent);
+        } else if (appProperties.isSplitFlagForAllMultipart()
+                && EncodingUtils.messageContainsInfoAboutConcatenatedSms(messageEvent)) {
+            messageEvent.setSplitForSmsc(true);
         }
 
-        if (messageEvent.isDiameterCharging() && !messageEvent.isRetry()) {
+        if (!this.applyMultipartRetryConfiguration(messageEvent)) {
+            return;
+        }
+
+        // Alternative routing is a retry of the same logical message and must not consume credit again.
+        if (!messageEvent.isRetry()) {
+            this.incrementCreditUsedByOriginNetworkId(List.of(messageEvent)).run();
+        }
+
+        boolean shouldSendToCharging = messageEvent.isDiameterCharging() && (!messageEvent.isRetry() || ChargingUtils.requiresEcurChargingForRetry(messageEvent));
+        if (shouldSendToCharging) {
+            if (usesMoSourceNetworkForCharging(messageEvent)) {
+                prepareMoSourceNetworkForCharging(messageEvent);
+            }
+            if (hasChargingNetworkNode(messageEvent)) {
+                messageEvent.setSriForCharging(false);
+            }
+            if (requiresSriForCharging(messageEvent)) {
+                this.publishChargingSri(messageEvent, routing.getNetworkIdSriForCharging());
+                return;
+            }
+            String topicByPriority = KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority());
+            this.kafkaTemplate.send(topicByPriority, messageEvent.toString());
+            return;
+        }
+        this.publishInKafkaTopic(messageEvent);
+    }
+
+    private void publishChargingSri(MessageEvent messageEvent, Integer ss7NetworkId) {
+        if (ss7NetworkId == null) {
+            log.error("SRI for Charging is enabled but no SS7 gateway is configured for routing rule {}",
+                    messageEvent.getRoutingId());
             String topicByPriority = KafkaUtils.getChargingTopicPriority(messageEvent.getSmscMessagePriority());
             this.kafkaTemplate.send(topicByPriority, messageEvent.toString());
             return;
         }
 
-        this.publishInKafkaTopic(messageEvent);
+        String topic = KafkaUtils.getSs7ChargingDestinationTopic(ss7NetworkId, messageEvent.getSmscMessagePriority());
+        this.kafkaTemplate.send(topic, messageEvent.toString());
+    }
+
+    private boolean requiresSriForCharging(MessageEvent messageEvent) {
+        return !messageEvent.isDlr()
+                && messageEvent.isDiameterCharging()
+                && ChargingType.ECUR.equals(messageEvent.getChargingType())
+                && messageEvent.isSriForCharging()
+                && !hasChargingNetworkNode(messageEvent)
+                && !isMoSourceCharging(messageEvent);
+    }
+
+    private boolean usesMoSourceNetworkForCharging(MessageEvent messageEvent) {
+        return messageEvent.isDiameterCharging()
+                && ChargingType.ECUR.equals(messageEvent.getChargingType())
+                && messageEvent.isSriForCharging()
+                && isMoSourceCharging(messageEvent);
+    }
+
+    private boolean isMoSourceCharging(MessageEvent messageEvent) {
+        return "GW".equalsIgnoreCase(messageEvent.getOriginNetworkType())
+                && !messageEvent.isDestinationCharging();
+    }
+
+    private void prepareMoSourceNetworkForCharging(MessageEvent messageEvent) {
+        if (!hasText(messageEvent.getSourceNetworkNodeNumber())) {
+            messageEvent.setSourceNetworkNodeNumber(messageEvent.getSccpCallingPartyAddress());
+        }
+        messageEvent.setSriForCharging(false);
+        log.debug("Using MO SCCP Calling Party Address {} for source charging of message {}",
+                messageEvent.getSourceNetworkNodeNumber(), messageEvent.getMessageId());
+    }
+
+    private boolean hasChargingNetworkNode(MessageEvent messageEvent) {
+        return hasText(messageEvent.isDestinationCharging()
+                ? messageEvent.getNetworkNodeNumber()
+                : messageEvent.getSourceNetworkNodeNumber());
+    }
+
+    private boolean hasText(String value) {
+        return Objects.nonNull(value) && !value.isBlank();
+    }
+
+    private boolean applyMultipartRetryConfiguration(MessageEvent messageEvent) {
+        if (!messageEvent.isRetry() || messageEvent.isRetryAllParts()
+                || Objects.isNull(messageEvent.getMessageParts()) || messageEvent.getMessageParts().isEmpty()) {
+            return true;
+        }
+
+        List<com.paicbd.smsc.dto.MessagePart> pendingParts = messageEvent.getPendingMessageParts();
+        if (pendingParts.isEmpty()) {
+            log.info("Skipping retry for multipart message {} because all its parts were successfully sent",
+                    messageEvent.getMessageId());
+            return false;
+        }
+
+        messageEvent.setMessageParts(new ArrayList<>(pendingParts));
+        return true;
     }
 
     public void processDlr(MessageEvent messageEvent) {
@@ -883,13 +1223,16 @@ public class CommonProcessor {
             String statusDlr = StaticMethods.getStatusFromMessageStateTlv(messageEvent)
                     .orElseGet(() -> Optional.ofNullable(messageEvent.getStatus()).orElse(""));
             DeliveryReceiptState state = UtilsEnum.getDeliverReceiptState(statusDlr.toUpperCase());
-            DeliveryReceipt receipt = new DeliveryReceipt(messageEvent.getMessageId(), 1, 1,
-                    new Date(), new Date(), state, errorCode.toString(), "");
 
             if (SIP_PROTOCOL.equalsIgnoreCase(messageEvent.getOriginProtocol())) {
-                this.processSipDlr(messageEvent, state, receipt);
+                this.processStoredMessageDlr(messageEvent, state, SIP_SUBMIT_SM_RESULT_TABLE);
+                return;
+            } else if (GeneralSmscConstants.HTTP2_PROTOCOL.equalsIgnoreCase(messageEvent.getOriginProtocol())) {
+                this.processStoredMessageDlr(messageEvent, state, SMSF_SUBMIT_SM_RESULT_TABLE);
                 return;
             }
+
+            DeliveryReceipt receipt = new DeliveryReceipt(messageEvent.getMessageId(), 1, 1, new Date(), new Date(), state, errorCode.toString(), "");
 
             boolean isMessageSendOverSmpp = GeneralSmscConstants.SMPP_PROTOCOL.equalsIgnoreCase(messageEvent.getOriginProtocol());
             String table = isMessageSendOverSmpp ? SMPP_SUBMIT_SM_RESULT_TABLE : HTTP_SUBMIT_SM_RESULT_TABLE;
@@ -960,15 +1303,15 @@ public class CommonProcessor {
         });
     }
 
-    private void processSipDlr(MessageEvent receiveDlrEvent, DeliveryReceiptState state, DeliveryReceipt receipt) {
+    private void processStoredMessageDlr(MessageEvent receiveDlrEvent, DeliveryReceiptState state, String table) {
         String key = receiveDlrEvent.getDeliverSmId();
-        String existsSubmitResp = scyllaManager.selectFromTable(SIP_SUBMIT_SM_RESULT_TABLE, key);
+        String existsSubmitResp = scyllaManager.selectFromTable(table, key);
         if (existsSubmitResp == null || existsSubmitResp.isBlank()) {
+            log.debug("SMSC received {} DLR for key {} but no result was found in table {}", receiveDlrEvent.getOriginProtocol(), key, table);
             return;
         }
-
         MessageEvent originalMessageEvent = Converter.stringToObject(existsSubmitResp, MessageEvent.class);
-        scyllaManager.deleteFromTable(SIP_SUBMIT_SM_RESULT_TABLE, key);
+        scyllaManager.deleteFromTable(table, key);
 
         if (!originalMessageEvent.isFinalSegmentForSplitSmsc()) {
             log.debug("Skipping SIP DLR for non-final segment: key={}, messageId={}, parentId={}, segment={}/{}, splitForSmsc={}", key,
@@ -982,10 +1325,13 @@ public class CommonProcessor {
 
         this.sentRefund(state, originalMessageEvent, originalMessageEvent.isApplyForRefund(), originalMessageEvent.getMessageId());
 
+        Integer errorCode = Optional.ofNullable(receiveDlrEvent.getErrorCode()).orElse(0);
+        DeliveryReceipt receipt = new DeliveryReceipt(originalMessageEvent.getMessageId(), 1, 1, new Date(), new Date(), state, errorCode.toString(), "");
         originalMessageEvent = originalMessageEvent.createDeliveryReceiptMessage(null, null);
+        receipt.setId(originalMessageEvent.getMessageId());
         originalMessageEvent.setShortMessage(receipt.toString());
         originalMessageEvent.setDelReceipt(receipt.toString());
-        originalMessageEvent.setErrorCode(receiveDlrEvent.getErrorCode());
+        originalMessageEvent.setErrorCode(errorCode);
         originalMessageEvent.setStatus(receipt.getFinalStatus().name());
         originalMessageEvent.setOptionalParameters(null);
 

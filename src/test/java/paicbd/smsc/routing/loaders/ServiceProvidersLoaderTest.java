@@ -11,7 +11,7 @@ import org.mockito.InjectMocks;
 import org.mockito.Mock;
 import org.mockito.Spy;
 import org.mockito.junit.jupiter.MockitoExtension;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 import java.util.ArrayList;
 import java.util.Map;
@@ -31,7 +31,7 @@ import static org.mockito.Mockito.when;
 @ExtendWith(MockitoExtension.class)
 class ServiceProvidersLoaderTest {
     @Mock
-    JedisCluster jedisCluster;
+    RedisManager redisManager;
 
     @Mock
     ConcurrentMap<Integer, ServiceProvider> serviceProviders;
@@ -43,7 +43,7 @@ class ServiceProvidersLoaderTest {
     @BeforeEach
     void setUp() {
         serviceProviders = spy(new ConcurrentHashMap<>());
-        serviceProvidersLoader = new ServiceProvidersLoader(jedisCluster, serviceProviders);
+        serviceProvidersLoader = new ServiceProvidersLoader(redisManager, serviceProviders);
     }
 
     @Test
@@ -60,7 +60,7 @@ class ServiceProvidersLoaderTest {
                 .networkId(1)
                 .name("fakeServiceProvider")
                 .build();
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME)).thenReturn(Map.of("1", serviceProvider.toString()));
+        when(redisManager.hgetAll(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME)).thenReturn(Map.of("1", serviceProvider.toString()));
         serviceProvidersLoader.init();
         assertEquals(1, serviceProviders.size());
     }
@@ -68,7 +68,7 @@ class ServiceProvidersLoaderTest {
     @Test
     @DisplayName("Init with data in redis but invalid then service providers is empty")
     void initWithDataInRedisButInvalidThenServiceProvidersIsEmpty() {
-        when(jedisCluster.hgetAll(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME)).thenReturn(Map.of("1", "invalid"));
+        when(redisManager.hgetAll(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME)).thenReturn(Map.of("1", "invalid"));
         serviceProvidersLoader.init();
         assertEquals(0, serviceProviders.size());
     }
@@ -76,7 +76,7 @@ class ServiceProvidersLoaderTest {
     @Test
     @DisplayName("Update Service Provider when redis return null then not set value in Map")
     void updateServiceProviderWhenRedisReturnNullThenNotSetValueInMap() {
-        when(jedisCluster.hget(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME, "1")).thenReturn(null);
+        when(redisManager.hget(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME, "1")).thenReturn(null);
         serviceProvidersLoader.updateServiceProvider("1");
         verify(serviceProviders, never()).put(anyInt(), any(ServiceProvider.class));
     }
@@ -94,7 +94,7 @@ class ServiceProvidersLoaderTest {
                 .headerSecurityName("Authorization")
                 .callbackHeadersHttp(new ArrayList<>())
                 .build();
-        when(jedisCluster.hget(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME, "1")).thenReturn(serviceProvider.toString());
+        when(redisManager.hget(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME, "1")).thenReturn(serviceProvider.toString());
         serviceProvidersLoader.updateServiceProvider("1");
 
         ArgumentCaptor<Integer> networkIdCaptor = ArgumentCaptor.forClass(Integer.class);
@@ -115,7 +115,7 @@ class ServiceProvidersLoaderTest {
                 .name("fakeServiceProvider")
                 .build();
         serviceProviders.put(1, serviceProvider);
-        serviceProvidersLoader = new ServiceProvidersLoader(jedisCluster, serviceProviders);
+        serviceProvidersLoader = new ServiceProvidersLoader(redisManager, serviceProviders);
 
         serviceProvidersLoader.deleteServiceProvider("1");
         verify(serviceProviders).remove(1);
@@ -130,7 +130,7 @@ class ServiceProvidersLoaderTest {
                 .name("fakeServiceProvider")
                 .build();
         serviceProviders.put(1, serviceProvider);
-        serviceProvidersLoader = new ServiceProvidersLoader(jedisCluster, serviceProviders);
+        serviceProvidersLoader = new ServiceProvidersLoader(redisManager, serviceProviders);
 
         serviceProvidersLoader.deleteServiceProvider("2");
         verify(serviceProviders).remove(2);

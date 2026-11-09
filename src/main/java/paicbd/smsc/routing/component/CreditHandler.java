@@ -17,7 +17,6 @@ import com.paicbd.smsc.utils.Converter;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
-import org.springframework.scheduling.annotation.Async;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -37,8 +36,7 @@ public class CreditHandler {
     private final AppProperties appProperties;
     private final ConcurrentMap<Integer, AtomicLong> creditUsed;
 
-    @Async
-    @Scheduled(fixedRateString = "${backend.RequestFrequency}")
+    @Scheduled(fixedDelayString = "${backend.RequestFrequency}")
     public void processAndSendData() {
         ConcurrentMap<Integer, AtomicInteger> copy = new ConcurrentHashMap<>();
         this.creditUsed.forEach((k, v) -> copy.put(k, new AtomicInteger((int) v.get())));

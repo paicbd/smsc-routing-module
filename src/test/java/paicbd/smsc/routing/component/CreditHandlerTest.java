@@ -12,6 +12,8 @@ import org.mockito.junit.jupiter.MockitoExtension;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
+import org.springframework.scheduling.annotation.Async;
+import org.springframework.scheduling.annotation.Scheduled;
 import paicbd.smsc.routing.util.AppProperties;
 
 import java.io.IOException;
@@ -29,6 +31,7 @@ import java.util.concurrent.atomic.AtomicLong;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.Mockito.doThrow;
@@ -123,6 +126,17 @@ class CreditHandlerTest {
         creditHandler.processAndSendData();
 
         verifyNoInteractions(httpClient);
+    }
+
+    @Test
+    void processAndSendDataShouldWaitForCompletionBeforeSchedulingTheNextExecution() throws NoSuchMethodException {
+        var method = CreditHandler.class.getMethod("processAndSendData");
+        Scheduled scheduled = method.getAnnotation(Scheduled.class);
+
+        assertNotNull(scheduled);
+        assertEquals("${backend.RequestFrequency}", scheduled.fixedDelayString());
+        assertTrue(scheduled.fixedRateString().isEmpty());
+        assertNull(method.getAnnotation(Async.class));
     }
 
     @Test

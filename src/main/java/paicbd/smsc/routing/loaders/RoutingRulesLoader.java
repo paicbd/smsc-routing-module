@@ -8,7 +8,7 @@ import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Component;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 import java.util.List;
 import java.util.Map;
@@ -19,7 +19,7 @@ import java.util.concurrent.ConcurrentMap;
 @Component
 @RequiredArgsConstructor
 public class RoutingRulesLoader {
-    private final JedisCluster jedisCluster;
+    private final RedisManager redisManager;
     private final ConcurrentMap<Integer, List<RoutingRule>> routingRules;
 
     @PostConstruct
@@ -28,7 +28,7 @@ public class RoutingRulesLoader {
     }
 
     private void loadRoutingRules() {
-        Map<String, String> redisRoutingRulesMap = jedisCluster.hgetAll(GeneralSmscConstants.ROUTING_RULES_HASH_NAME);
+        Map<String, String> redisRoutingRulesMap = redisManager.hgetAll(GeneralSmscConstants.ROUTING_RULES_HASH_NAME);
         if (redisRoutingRulesMap.isEmpty()) {
             log.warn("No routing rules found in cache.");
             return;
@@ -43,7 +43,7 @@ public class RoutingRulesLoader {
     }
 
     public void updateRoutingRule(String networkId) {
-        String routingListRaw = jedisCluster.hget(GeneralSmscConstants.ROUTING_RULES_HASH_NAME, networkId);
+        String routingListRaw = redisManager.hget(GeneralSmscConstants.ROUTING_RULES_HASH_NAME, networkId);
         if (routingListRaw == null) {
             log.info("Error trying update routing rule for networkId {}", networkId);
             return;

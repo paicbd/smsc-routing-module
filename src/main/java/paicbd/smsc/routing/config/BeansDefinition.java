@@ -1,6 +1,7 @@
 package paicbd.smsc.routing.config;
 
 import com.paicbd.smsc.dto.Gateway;
+import com.paicbd.smsc.dto.Http2Gateway;
 import com.paicbd.smsc.dto.RoutingRule;
 import com.paicbd.smsc.dto.ServiceProvider;
 import com.paicbd.smsc.dto.SipGateways;
@@ -16,7 +17,7 @@ import lombok.extern.slf4j.Slf4j;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import paicbd.smsc.routing.util.AppProperties;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 import java.net.http.HttpClient;
 import java.util.List;
@@ -57,6 +58,11 @@ public class BeansDefinition {
     }
 
     @Bean
+    public ConcurrentMap<Integer, Http2Gateway> Http2GatewaysMap() {
+        return new ConcurrentHashMap<>();
+    }
+
+    @Bean
     public ConcurrentMap<Integer, ServiceProvider> serviceProviders() {
         return new ConcurrentHashMap<>();
     }
@@ -77,13 +83,14 @@ public class BeansDefinition {
     }
 
     @Bean
-    public JedisCluster jedisCluster() {
-        return Converter.paramsToJedisCluster(
+    public RedisManager redisManager() {
+        return Converter.paramsToRedisManager(
                 new UtilsRecords.JedisConfigParams(appProperties.getRedisNodes(), appProperties.getRedisMaxTotal(),
                         appProperties.getRedisMinIdle(), appProperties.getRedisMaxIdle(),
                         appProperties.isRedisBlockWhenExhausted(), appProperties.getRedisConnectionTimeout(),
                         appProperties.getRedisSoTimeout(), appProperties.getRedisMaxAttempts(),
-                        appProperties.getRedisUser(), appProperties.getRedisPassword())
+                        appProperties.getRedisUser(), appProperties.getRedisPassword(),
+                        appProperties.isRedisStandaloneEnabled())
         );
     }
 

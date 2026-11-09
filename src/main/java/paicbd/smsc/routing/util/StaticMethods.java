@@ -22,6 +22,8 @@ import static com.paicbd.smsc.utils.EncodingUtils.GSM7_DATA_CODINGS;
 import static com.paicbd.smsc.utils.EncodingUtils.UCS2_DATA_CODINGS;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.DIAMETER_PROTOCOL;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.HTTP_PROTOCOL;
+import static com.paicbd.smsc.utils.GeneralSmscConstants.HTTP2_PROTOCOL;
+import static com.paicbd.smsc.utils.GeneralSmscConstants.SIP_PROTOCOL;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.SMPP_PROTOCOL;
 import static com.paicbd.smsc.utils.GeneralSmscConstants.SS7_PROTOCOL;
 
@@ -44,7 +46,7 @@ public class StaticMethods {
                     messageType = (event.isMoMessage()) ? UtilsEnum.MessageType.DELIVER : UtilsEnum.MessageType.MESSAGE;
                 }
             }
-            case HTTP_PROTOCOL, SMPP_PROTOCOL, DIAMETER_PROTOCOL ->
+            case HTTP_PROTOCOL, SMPP_PROTOCOL, DIAMETER_PROTOCOL, HTTP2_PROTOCOL, SIP_PROTOCOL ->
                     messageType = (event.isDlr()) ? UtilsEnum.MessageType.DELIVER : UtilsEnum.MessageType.MESSAGE;
             default -> throw new IllegalStateException("Unexpected value: " + event.getOriginProtocol());
         }
@@ -138,33 +140,30 @@ public class StaticMethods {
         return null;
     }
 
-    public static Integer obtainSs7SmsLengthByDataCoding(MessageEvent event, boolean shouldSplitMessage, int concatUdhLength) {
-        int dataCoding = event.getDataCoding();
+    public static Integer obtainSs7SmsLengthByDataCoding(
+            int dataCoding, int encodedMessageLength, int udhLength, boolean shouldSplitMessage, int concatUdhLength) {
         if (GSM7_DATA_CODINGS.contains(dataCoding)) {
             log.debug("To ss7, Data coding: {}. Using GSM 7-bit rules.", dataCoding);
-            return shouldSplitMessage ? calculateGsm7Length(event, concatUdhLength) : DEFAULT_GSM7_SMS_LENGTH;
+            return shouldSplitMessage ? calculateGsm7Length(encodedMessageLength, udhLength, concatUdhLength) : DEFAULT_GSM7_SMS_LENGTH;
         }
 
         if (UCS2_DATA_CODINGS.contains(dataCoding)) {
             log.debug("To ss7, Data coding: {}. Using UCS2 rules.", dataCoding);
-            return shouldSplitMessage ? calculateSs7Ucs2Length(event, concatUdhLength) : DEFAULT_UCS2_SMS_LENGTH;
+            return shouldSplitMessage ? calculateSs7Ucs2Length(encodedMessageLength, udhLength, concatUdhLength) : DEFAULT_UCS2_SMS_LENGTH;
         }
 
         log.debug("To ss7, Data coding: {}. Using binary rules.", dataCoding);
-        return shouldSplitMessage ? calculateBinaryLength(event, concatUdhLength) : DEFAULT_BINARY_SMS_LENGTH;
+        return shouldSplitMessage ? calculateBinaryLength(encodedMessageLength, udhLength, concatUdhLength) : DEFAULT_BINARY_SMS_LENGTH;
     }
 
-    private static int calculateGsm7Length(MessageEvent event, int concatUdhLength) {
-        int messageLength = EncodingUtils.isHexadecimal(event.getShortMessage()) ?
-                (event.getShortMessage().length() / 2) : event.getShortMessage().length();
-
-        if (event.getUdhLength() > 0) {
-            int udhTotalBytes = event.getUdhLength() + 1;
+    private static int calculateGsm7Length(int encodedMessageLength, int udhLength, int concatUdhLength) {
+        if (udhLength > 0) {
+            int udhTotalBytes = udhLength + 1;
             int udhBits = udhTotalBytes * 8;
             int udhChars = (int) Math.ceil(udhBits / 7.0);
             int availableChars = DEFAULT_GSM7_SMS_LENGTH - udhChars;
 
-            if (messageLength <= availableChars) {
+            if (encodedMessageLength <= availableChars) {
                 return availableChars;
             } else {
                 int totalUdhBytes = udhTotalBytes + concatUdhLength;
@@ -173,22 +172,19 @@ public class StaticMethods {
                 return DEFAULT_GSM7_SMS_LENGTH - totalUdhChars;
             }
 
-        } else if (messageLength > DEFAULT_GSM7_SMS_LENGTH) {
+        } else if (encodedMessageLength > DEFAULT_GSM7_SMS_LENGTH) {
             return DEFAULT_GSM7_SMS_LENGTH - (int) Math.ceil(concatUdhLength * 8 / 7.0);
         }
 
         return DEFAULT_GSM7_SMS_LENGTH;
     }
 
-    private static int calculateSs7Ucs2Length(MessageEvent event, int concatUdhLength) {
-        int realLength = event.getShortMessage().length();
-        int udhLength = event.getUdhLength();
-
+    private static int calculateSs7Ucs2Length(int encodedMessageLength, int udhLength, int concatUdhLength) {
         int currentUdhChars = udhLength > 0
                 ? (int) Math.ceil((udhLength + 1) / 2.0)
                 : 0;
 
-        if ((realLength + currentUdhChars) > DEFAULT_UCS2_SMS_LENGTH) {
+        if ((encodedMessageLength + currentUdhChars) > DEFAULT_UCS2_SMS_LENGTH) {
             return DEFAULT_UCS2_SMS_LENGTH
                    - (int) Math.ceil(concatUdhLength / 2.0)
                    - (int) Math.ceil(udhLength / 2.0);
@@ -197,14 +193,10 @@ public class StaticMethods {
         return DEFAULT_UCS2_SMS_LENGTH - currentUdhChars;
     }
 
-    private static int calculateBinaryLength(MessageEvent event, int concatUdhLength) {
-        boolean isHex = EncodingUtils.isHexadecimal(event.getShortMessage().trim());
-        int realLength = isHex ? event.getShortMessage().length() / 2 : event.getShortMessage().length();
-        int udhLength = event.getUdhLength();
-
+    private static int calculateBinaryLength(int encodedMessageLength, int udhLength, int concatUdhLength) {
         int totalUdhBytes = udhLength > 0 ? udhLength + 1 : 0;
 
-        if ((realLength + totalUdhBytes) > DEFAULT_BINARY_SMS_LENGTH) {
+        if ((encodedMessageLength + totalUdhBytes) > DEFAULT_BINARY_SMS_LENGTH) {
             return DEFAULT_BINARY_SMS_LENGTH
                    - concatUdhLength
                    - udhLength;
@@ -237,5 +229,11 @@ public class StaticMethods {
             case 8 -> "REJECTD";
             default -> "UNKNOWN";
         };
+    }
+
+    public static boolean isHexadecimalMessage(MessageEvent messageEvent) {
+        Integer dataCoding = Optional.ofNullable(messageEvent.getDataCoding()).orElse(0);
+        boolean isValidDataCoding = GSM7_DATA_CODINGS.contains(dataCoding) || UCS2_DATA_CODINGS.contains(dataCoding);
+        return EncodingUtils.isHexadecimal(messageEvent.getShortMessage().trim()) && !isValidDataCoding;
     }
 }

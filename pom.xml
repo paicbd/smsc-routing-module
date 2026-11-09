@@ -10,7 +10,7 @@
 	</parent>
 	<groupId>com.paicbd.smsc</groupId>
 	<artifactId>routing</artifactId>
-	<version>3.2.0-SNAPSHOT</version>
+	<version>3.3.0-SNAPSHOT</version>
 	<name>routing</name>
 	<description>Routing Module by PAiC</description>
 	<licenses>
@@ -50,8 +50,7 @@
 		<!-- Dependency versions -->
 		<redis.clients.version>5.0.2</redis.clients.version>
 		<jsmpp.version>3.1.5</jsmpp.version>
-		<paic.licenser.version>2.0</paic.licenser.version>
-		<smsc-utils.version>3.1.0-86</smsc-utils.version>
+		<smsc-utils.version>3.1.0-OPEN-36</smsc-utils.version>
 		<mockito.version>5.12.0</mockito.version>
 		<junit.jupiter.version>5.10.3</junit.jupiter.version>
 		<powermock.version>2.0.9</powermock.version>

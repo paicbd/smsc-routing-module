@@ -14,13 +14,13 @@ import jakarta.annotation.PostConstruct;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.util.Assert;
-import redis.clients.jedis.JedisCluster;
+import com.paicbd.smsc.utils.RedisManager;
 
 @Slf4j
 @Component
 @RequiredArgsConstructor
 public class ServiceProvidersLoader {
-    private final JedisCluster jedisCluster;
+    private final RedisManager redisManager;
     private final ConcurrentMap<Integer, ServiceProvider> serviceProviders;
 
     @PostConstruct
@@ -29,7 +29,7 @@ public class ServiceProvidersLoader {
     }
 
     private void loadServiceProviders() {
-        Map<String, String> spRedisMap = jedisCluster.hgetAll(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME);
+        Map<String, String> spRedisMap = redisManager.hgetAll(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME);
         if (spRedisMap.isEmpty()) {
             log.warn("No service providers found in cache.");
             return;
@@ -44,7 +44,7 @@ public class ServiceProvidersLoader {
     }
 
     public void updateServiceProvider(String networkId) {
-        String spInRaw = jedisCluster.hget(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME, networkId);
+        String spInRaw = redisManager.hget(GeneralSmscConstants.SERVICE_PROVIDERS_HASH_NAME, networkId);
         if (Objects.isNull(spInRaw)) {
             log.warn("Service providers was not found on updateServiceProvider");
             return;
